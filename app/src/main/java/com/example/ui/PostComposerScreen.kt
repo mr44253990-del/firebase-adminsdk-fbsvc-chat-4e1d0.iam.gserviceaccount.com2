@@ -225,7 +225,17 @@ fun PostComposerScreen(viewModel: ChatViewModel, onBack: () -> Unit, onPublished
                             viewModel.createPost(
                                 text = text.trim(), imageUrl = imageMedia.firstOrNull()?.publicUrl.orEmpty(), audioUrl = "", videoUrl = videoMedia?.publicUrl.orEmpty(),
                                 isPrivate = privatePost,
-                                onComplete = { postId -> publishing = false; draftPrefs.edit().clear().apply(); if (!privatePost && !postId.isNullOrBlank()) viewModel.notifyMentionedUsers(text, postId, "in a post"); if (privatePost) onPublished() else publishedPostId = postId },
+                                onComplete = { postId ->
+                                    publishing = false
+                                    if (postId.isNullOrBlank()) {
+                                        Toast.makeText(context, tr("Post failed — check your connection and try again"), Toast.LENGTH_LONG).show()
+                                    } else {
+                                        draftPrefs.edit().clear().apply()
+                                        if (!privatePost) viewModel.notifyMentionedUsers(text, postId, "in a post")
+                                        Toast.makeText(context, if (privatePost) tr("Posted — only you can see it") else tr("Posted publicly — everyone can see it"), Toast.LENGTH_SHORT).show()
+                                        if (privatePost) onPublished() else publishedPostId = postId
+                                    }
+                                },
                                 title = title.trim(),
                                 tags = tags.split(",", " ").map { it.trim().removePrefix("#") }.filter { it.isNotBlank() }.distinct(),
                                 taggedUserIds = taggedIds.toList(), feeling = feeling,
@@ -290,9 +300,9 @@ fun PostComposerScreen(viewModel: ChatViewModel, onBack: () -> Unit, onPublished
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         AssistChip(
                             onClick = { privatePost = !privatePost },
-                            label = { Text(if (privatePost) "Only me" else "Public", fontSize = 11.sp) },
-                            leadingIcon = { Icon(if (privatePost) Icons.Outlined.Lock else Icons.Outlined.Public, null, Modifier.size(15.dp)) },
-                            modifier = Modifier.height(30.dp)
+                            label = { Text(if (privatePost) tr("Only me — tap for Public") else tr("Public — everyone can see"), fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                            leadingIcon = { Icon(if (privatePost) Icons.Outlined.Lock else Icons.Outlined.Public, null, Modifier.size(16.dp)) },
+                            modifier = Modifier.height(36.dp)
                         )
                         if (feeling.isNotBlank()) AssistChip(onClick = { toolTab = "feeling" }, label = { Text(feeling, fontSize = 11.sp) }, modifier = Modifier.height(30.dp))
                         if (isReel) AssistChip(onClick = { toolTab = "media" }, label = { Text(tr("Reel"), fontSize = 11.sp) }, modifier = Modifier.height(30.dp))

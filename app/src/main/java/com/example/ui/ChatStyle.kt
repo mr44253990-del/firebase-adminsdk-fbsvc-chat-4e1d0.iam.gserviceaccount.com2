@@ -408,7 +408,7 @@ private fun ColumnScope.PreviewBubble(text: String, sent: Boolean, appearance: C
     val palette = rememberBubblePalette(sent, spec, spec?.accent, style)
     val shape = chatBubbleShape(appearance, sent)
     val width by animateFloatAsState(appearance.maxWidthFraction, label = "preview_width")
-    Box(Modifier.fillMaxWidth(width).align(if (sent) Alignment.End else Alignment.Start), contentAlignment = if (sent) Alignment.CenterEnd else Alignment.CenterStart) {
+    Box(Modifier.fillMaxWidth(width.coerceIn(0f, 1f)).align(if (sent) Alignment.End else Alignment.Start), contentAlignment = if (sent) Alignment.CenterEnd else Alignment.CenterStart) {
         Column(
             Modifier.chatBubble(style, shape, palette, appearance)
                 .padding(horizontal = appearance.innerPadding.dp, vertical = (appearance.innerPadding * .62f).dp)

@@ -163,7 +163,7 @@ fun OnboardingScreen(onFinished: () -> Unit) {
                         val selected = i == pagerState.currentPage
                         val width by animateDpAsState(if (selected) 28.dp else 8.dp, spring(dampingRatio = .6f), label = "dot_w")
                         Box(
-                            Modifier.height(8.dp).width(width).clip(CircleShape)
+                            Modifier.height(8.dp).width(width.coerceAtLeast(0.dp)).clip(CircleShape)
                                 .background(if (selected) Brush.horizontalGradient(listOf(top, bottom)) else Brush.horizontalGradient(listOf(Color.White.copy(alpha = .3f), Color.White.copy(alpha = .3f))))
                                 .clickable { scope.launch { pagerState.animateScrollToPage(i) } }
                         )

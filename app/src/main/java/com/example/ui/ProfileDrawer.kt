@@ -39,23 +39,17 @@ import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.AdminPanelSettings
-import androidx.compose.material.icons.outlined.Analytics
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Groups
-import androidx.compose.material.icons.outlined.Logout
-import androidx.compose.material.icons.outlined.NewReleases
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -127,12 +121,7 @@ fun ProfileDrawerHost(
     onProfileSettings: () -> Unit,
     onDiscover: () -> Unit,
     onPermissions: () -> Unit,
-    onSmartHub: () -> Unit,
-    onAiStudio: () -> Unit,
-    onWhatsNew: () -> Unit,
-    onAdminAnalytics: () -> Unit,
-    onAdminCenter: () -> Unit,
-    onSignOut: () -> Unit
+    onAdminCenter: () -> Unit
 ) {
     val reduceMotion = rememberReduceMotion()
     val fraction = remember { Animatable(0f) }
@@ -168,7 +157,7 @@ fun ProfileDrawerHost(
         Box(
             Modifier
                 .fillMaxSize()
-                .graphicsLayer { alpha = fraction.value }
+                .graphicsLayer { alpha = fraction.value.coerceIn(0f, 1f) }
                 .background(Color.Black.copy(alpha = 0.55f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
@@ -272,42 +261,8 @@ fun ProfileDrawerHost(
                 DrawerRow(Icons.Outlined.Shield, listOf(Color(0xFF6C5CE7), Color(0xFF14A3B8)), tr("Permission manager")) {
                     onDismiss(); onPermissions()
                 }
-                DrawerRow(Icons.Outlined.TravelExplore, listOf(Color(0xFF19C37D), Color(0xFF14A3B8)), tr("Smart Hub  •  search everything")) {
-                    onDismiss(); onSmartHub()
-                }
-                DrawerRow(Icons.Outlined.AutoAwesome, listOf(Color(0xFF8B7BFF), Color(0xFF36D8E6)), tr("AI Studio  •  rewrite, translate, captions…")) {
-                    onDismiss(); onAiStudio()
-                }
-                DrawerRow(Icons.Outlined.NewReleases, listOf(Color(0xFFFF6FB5), Color(0xFF8B7BFF)), tr("What's new in this update")) {
-                    onDismiss(); onWhatsNew()
-                }
-                if (isAdmin) {
-                    DrawerRow(Icons.Outlined.Analytics, listOf(Color(0xFF14B8A6), Color(0xFF0E9384)), tr("Admin analytics dashboard"), chevron = false) {
-                        onDismiss(); onAdminAnalytics()
-                    }
-                    DrawerRow(Icons.Outlined.AdminPanelSettings, listOf(Color(0xFF0EA5A4), Color(0xFF0B8078)), tr("Admin control center")) {
-                        onDismiss(); onAdminCenter()
-                    }
-                }
-
                 Spacer(Modifier.height(4.dp))
                 DarkAndLanguageCard(darkMode = darkMode, onDarkModeChange = onDarkModeChange)
-                DrawerRow(Icons.Outlined.Logout, listOf(Color(0xFFE11D48), Color(0xFF9F1239)), tr("Sign out"), danger = true) {
-                    onDismiss(); onSignOut()
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                    HorizontalDivider(Modifier.weight(1f), color = scheme.outlineVariant.copy(alpha = .5f))
-                    Text("💙", fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp))
-                    HorizontalDivider(Modifier.weight(1f), color = scheme.outlineVariant.copy(alpha = .5f))
-                }
-                Column(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        "Convo Chat v" + com.example.BuildConfig.VERSION_NAME,
-                        fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = scheme.onSurface
-                    )
-                    Text("Made with ❤️ by Rakib", fontSize = 10.5.sp, color = scheme.onSurfaceVariant)
-                }
             }
         }
     }

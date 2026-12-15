@@ -750,15 +750,19 @@ private fun SwapVideoContainer(
     val w by animateDpAsState(if (isMain) fullW else 111.dp, boundsSpec, label = "video_w")
     val h by animateDpAsState(if (isMain) fullH else 148.dp, boundsSpec, label = "video_h")
     val radius by animateDpAsState(if (isMain) 0.dp else 22.dp, spring(dampingRatio = .82f, stiffness = 380f), label = "video_r")
+    // v6.5.1 crash fix: the underdamped spring overshoots below the 0.dp main
+    // target (22 -> 0 undershoots ~0.24dp) and RoundedCornerShape throws on a
+    // negative corner size. Clamp once, use everywhere below.
+    val safeRadius = radius.coerceAtLeast(0.dp)
     Box(
-        Modifier.offset(x, y).size(w, h).zIndex(if (isMain) 0f else 2f)
-            .then(if (!isMain) Modifier.shadow(10.dp, RoundedCornerShape(radius), ambientColor = accent, spotColor = accent) else Modifier)
-            .clip(RoundedCornerShape(radius))
+        Modifier.offset(x, y).size(w.coerceAtLeast(0.dp), h.coerceAtLeast(0.dp)).zIndex(if (isMain) 0f else 2f)
+            .then(if (!isMain) Modifier.shadow(10.dp, RoundedCornerShape(safeRadius), ambientColor = accent, spotColor = accent) else Modifier)
+            .clip(RoundedCornerShape(safeRadius))
             .then(
                 if (!isMain) Modifier.border(
                     2.dp,
                     Brush.linearGradient(listOf(Color.White.copy(.85f), accent, Color.White.copy(.35f))),
-                    RoundedCornerShape(radius)
+                    RoundedCornerShape(safeRadius)
                 ) else Modifier
             )
             .background(Color.Black)

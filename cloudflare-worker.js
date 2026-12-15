@@ -12,7 +12,7 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 57;
+const WORKER_API_VERSION = 58;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
 const WORKER_RELEASE = "6.5.0";
@@ -1036,7 +1036,7 @@ export default {
       if (!/^[A-Za-z0-9_-]{4,160}$/.test(reelId)) return htmlResponse("Invalid reel link", 400);
       try {
         const post = await firestoreGet(env, `posts/${reelId}`);
-        if (!post || post.isPrivate === true) {
+        if (!post || (post.isPrivate === true || post.private === true)) {
           return landingResponse(landingPage({
             title: "Convo Chat Reel",
             description: "Watch reels, chat and call on Convo Chat.",
@@ -1107,7 +1107,7 @@ export default {
       if (!/^[A-Za-z0-9_-]{4,160}$/.test(postId)) return htmlResponse("Invalid post link", 400);
       try {
         const post = await firestoreGet(env, `posts/${postId}`);
-        if (!post || post.isPrivate === true) return htmlResponse("Post not found", 404);
+        if (!post || (post.isPrivate === true || post.private === true)) return htmlResponse("Post not found", 404);
         const title = String(post.title || `${post.senderName || "Someone"} on Convo Chat`).slice(0, 140);
         const description = String(post.text || "Open this post in Convo Chat").slice(0, 240);
         const image = safeHttpsUrl(post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : "") || post.thumbnailUrl);

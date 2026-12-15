@@ -900,7 +900,7 @@ export default {
       if (!/^[A-Za-z0-9_-]{4,160}$/.test(postId)) return htmlResponse("Invalid post link", 400);
       try {
         const post = await firestoreGet(env, `posts/${postId}`);
-        if (!post || post.isPrivate === true) return htmlResponse("Post not found", 404);
+        if (!post || (post.isPrivate === true || post.private === true)) return htmlResponse("Post not found", 404);
         const title = escapeHtml(post.title || `${post.senderName || "Someone"} on Convo Chat`);
         const description = escapeHtml(String(post.text || "Open this post in Convo Chat").slice(0,240));
         const image = escapeHtml(post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : "") || "");

@@ -573,3 +573,12 @@ paste করে **Publish**। v6.5-এ যা বদলালো:
 - [ ] Imported reel home feed-এ নেই (Post Everywhere off থাকলে)
 
 পুরনো app (≤6.4) imported reel দেখতেই পাবে না — এটা ইচ্ছাকৃত, কোনো crash নেই।
+
+## v6.5.1 — post field-name hotfix (Worker API 58)
+
+নতুন rules publish লাগবে না। v6.5.1 থেকে post explicit map দিয়ে লেখা হয়
+(`isPrivate`/`isReel` ঠিক নামে); পুরনো doc (`private`/`reel`) অ্যাপ খুললেই
+নিজের post self-heal হয়ে যাবে। Worker update করলে (API 58) public post/reel
+page পুরনো `private: true` post-ও লুকিয়ে রাখবে। Feed-এর composite index
+(`isPrivate` + `timestamp`) না থাকলেও এখন fallback query-তে feed চলবে,
+তবু index বানিয়ে রাখা ভালো (ধাপ ৪)।

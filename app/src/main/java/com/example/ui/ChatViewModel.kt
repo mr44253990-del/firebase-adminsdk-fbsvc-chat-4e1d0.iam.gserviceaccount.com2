@@ -422,6 +422,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val hasMorePosts: StateFlow<Boolean> = _hasMorePosts.asStateFlow()
     private var postsPageCursor: DocumentSnapshot? = null
     private var postsHeadListener: ListenerRegistration? = null
+    private var postsFeedFallbackActive = false
     private var ownPrivatePostsListener: ListenerRegistration? = null
     private val loadedPagedPosts = linkedMapOf<String, Post>()
     private val ownPrivatePosts = linkedMapOf<String, Post>()
@@ -6040,22 +6041,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val generation = ++postsPageGeneration
+        postsFeedFallbackActive = false
         postsHeadListener?.remove()
         postsHeadListener = null
         ownPrivatePostsListener?.remove()
         ownPrivatePosts.clear()
-        // Own private posts: rules only let the author read them, so they are
-        // listened separately and merged into the feed locally.
+        // Own posts (public + private): listened separately and merged into
+        // the feed locally, so your own post is always visible to you even if
+        // the public feed query/index is broken. Legacy docs written before
+        // v6.5.1 carry "private"/"reel" instead of "isPrivate"/"isReel"
+        // (Firestore bean mapping strips the is- prefix); self-heal them here
+        // so the public feed query and rules see the right fields.
         val myUidForPosts = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         if (myUidForPosts.isNotBlank()) {
             ownPrivatePostsListener = FirebaseFirestore.getInstance().collection("posts")
                 .whereEqualTo("senderId", myUidForPosts)
-                .whereEqualTo("isPrivate", true)
                 .limit(50)
                 .addSnapshotListener { snapshot, error ->
                     if (generation != postsPageGeneration || error != null || snapshot == null) return@addSnapshotListener
                     ownPrivatePosts.clear()
                     snapshot.documents.forEach { doc ->
+                        val heal = mutableMapOf<String, Any>()
+                        if (doc.getBoolean("isPrivate") == null) doc.getBoolean("private")?.let { heal["isPrivate"] = it }
+                        if (doc.getBoolean("isReel") == null) doc.getBoolean("reel")?.let { heal["isReel"] = it }
+                        if (doc.getBoolean("isAdminReel") == null) doc.getBoolean("adminReel")?.let { heal["isAdminReel"] = it }
+                        if (heal.isNotEmpty()) doc.reference.set(heal, com.google.firebase.firestore.SetOptions.merge())
                         parsePostDocument(doc, myUidForPosts, emptyList())?.let { ownPrivatePosts[doc.id] = it }
                     }
                     publishPagedPosts()
@@ -6074,7 +6084,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (generation != postsPageGeneration) return@addSnapshotListener
                 _postsLoading.value = false
                 if (error != null) {
-                    Log.e("FIRESTORE_POSTS", "Load failed: ${error.message}")
+                    // Most likely the isPrivate+timestamp composite index is not
+                    // created/Enabled in the Console yet. Fall back to a
+                    // single-field query (auto-indexed, rules-provable) and sort
+                    // client-side so the feed never just goes blank.
+                    Log.e("FIRESTORE_POSTS", "Load failed, using fallback query: ${error.message}")
+                    if (generation == postsPageGeneration && !postsFeedFallbackActive) {
+                        postsFeedFallbackActive = true
+                        _hasMorePosts.value = false
+                        postsPageCursor = null
+                        postsHeadListener?.remove()
+                        postsHeadListener = FirebaseFirestore.getInstance().collection("posts")
+                            .whereEqualTo("isPrivate", false)
+                            .limit(100)
+                            .addSnapshotListener { fbSnapshot, fbError ->
+                                if (generation != postsPageGeneration) return@addSnapshotListener
+                                _postsLoading.value = false
+                                if (fbError != null || fbSnapshot == null) {
+                                    Log.e("FIRESTORE_POSTS", "Fallback load failed: ${fbError?.message}")
+                                    return@addSnapshotListener
+                                }
+                                val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: ""
+                                val myBlocked = _currentUserState.value?.blockedUsers ?: emptyList()
+                                fbSnapshot.documents.forEach { doc ->
+                                    parsePostDocument(doc, currentUid, myBlocked)?.let { loadedPagedPosts[doc.id] = it }
+                                }
+                                publishPagedPosts()
+                            }
+                    }
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -6158,7 +6195,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 reactions = (doc.get("reactions") as? Map<*, *>)?.map { it.key.toString() to it.value.toString() }?.toMap() ?: emptyMap(),
                 comments = commentsList,
                 viewsCount = doc.getLong("viewsCount")?.toInt() ?: 0,
-                isPrivate = doc.getBoolean("isPrivate") ?: false,
+                isPrivate = doc.getBoolean("isPrivate") ?: doc.getBoolean("private") ?: false,
                 title = doc.getString("title") ?: "",
                 tags = (doc.get("tags") as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 taggedUserIds = (doc.get("taggedUserIds") as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
@@ -6166,7 +6203,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 backgroundStyle = doc.getString("backgroundStyle") ?: "glass",
                 textAnimation = doc.getString("textAnimation") ?: "none",
                 r2ObjectKeys = (doc.get("r2ObjectKeys") as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
-                isReel = doc.getBoolean("isReel") ?: false,
+                isReel = doc.getBoolean("isReel") ?: doc.getBoolean("reel") ?: false,
                 expiresAt = doc.getLong("expiresAt") ?: 0L,
                 imageUrls = (doc.get("imageUrls") as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 mediaReactions = (doc.get("mediaReactions") as? Map<*, *>)?.entries?.associate { entry ->
@@ -6177,7 +6214,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 embedHtml = "",
                 providerName = doc.getString("providerName") ?: "",
                 thumbnailUrl = doc.getString("thumbnailUrl") ?: "",
-                isAdminReel = doc.getBoolean("isAdminReel") ?: false,
+                isAdminReel = doc.getBoolean("isAdminReel") ?: doc.getBoolean("adminReel") ?: false,
                 provider = doc.getString("provider") ?: "",
                 providerVideoId = doc.getString("providerVideoId") ?: "",
                 embedUrl = doc.getString("embedUrl") ?: "",
@@ -6249,9 +6286,43 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             imageUrls = imageUrls.ifEmpty { imageUrl.takeIf { it.isNotBlank() }?.let(::listOf).orEmpty() }
         )
 
-        // Webhook shouldn't be called according to instruction ("কোন পোস্ট করলে রিকোয়েস্ট যাবে না")
+        // Explicit map, NOT .set(post): Firestore's bean mapper strips the
+        // is- prefix from Kotlin Boolean getters, so the object form wrote
+        // "private"/"reel" and the isPrivate feed query never matched — every
+        // native post was invisible in the feed (v6.3-v6.5.0 bug). Legacy
+        // names are dual-written for old app versions during transition.
+        val postMap = mapOf<String, Any?>(
+            "id" to post.id, "senderId" to post.senderId, "senderName" to post.senderName,
+            "senderProfilePic" to post.senderProfilePic, "text" to post.text,
+            "imageUrl" to post.imageUrl, "imageUrls" to post.imageUrls,
+            "audioUrl" to post.audioUrl, "audioTitle" to post.audioTitle,
+            "audioArtist" to post.audioArtist, "audioArtwork" to post.audioArtwork,
+            "audioSource" to post.audioSource, "videoUrl" to post.videoUrl,
+            "timestamp" to post.timestamp, "reactions" to post.reactions,
+            "comments" to post.comments.map { c -> mapOf(
+                "commentId" to c.commentId, "senderId" to c.senderId,
+                "senderName" to c.senderName, "text" to c.text, "timestamp" to c.timestamp,
+                "reactions" to c.reactions, "replyToId" to c.replyToId, "replyToName" to c.replyToName
+            ) },
+            "viewsCount" to post.viewsCount,
+            "isPrivate" to post.isPrivate, "private" to post.isPrivate,
+            "isReel" to post.isReel, "reel" to post.isReel,
+            "isAdminReel" to false, "adminReel" to false,
+            "title" to post.title, "tags" to post.tags, "taggedUserIds" to post.taggedUserIds,
+            "feeling" to post.feeling, "backgroundStyle" to post.backgroundStyle,
+            "textAnimation" to post.textAnimation, "r2ObjectKeys" to post.r2ObjectKeys,
+            "expiresAt" to post.expiresAt, "mediaReactions" to post.mediaReactions,
+            "sourceUrl" to "", "providerName" to "", "thumbnailUrl" to "",
+            "provider" to "", "providerVideoId" to "", "embedUrl" to "",
+            "authorName" to "", "authorUrl" to "", "category" to "", "submittedBy" to "",
+            "postEverywhere" to true, "autoGenerated" to false, "autoPostType" to ""
+        )
         FirebaseFirestore.getInstance().collection("posts").document(postId)
-            .set(post)
+            .set(postMap)
+            .addOnFailureListener { e ->
+                Log.e("FIRESTORE_POSTS", "Post write failed: ${e.message}")
+                onComplete("")
+            }
             .addOnSuccessListener {
                 taggedUserIds.forEach { taggedUid ->
                     createActivityNotification(taggedUid, "post_tag", postId, "tagged you in a post${if (title.isNotBlank()) ": $title" else ""}")
@@ -6266,7 +6337,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun editPost(postId: String, text: String, isPrivate: Boolean, title: String, tags: List<String>, onComplete: () -> Unit) {
         val postRef = FirebaseFirestore.getInstance().collection("posts").document(postId)
-        postRef.update(mapOf("text" to text, "title" to title, "tags" to tags, "isPrivate" to isPrivate, "editedAt" to System.currentTimeMillis()))
+        postRef.update(mapOf("text" to text, "title" to title, "tags" to tags, "isPrivate" to isPrivate, "private" to isPrivate, "editedAt" to System.currentTimeMillis()))
             .addOnSuccessListener {
                 onComplete()
                 loadPosts()

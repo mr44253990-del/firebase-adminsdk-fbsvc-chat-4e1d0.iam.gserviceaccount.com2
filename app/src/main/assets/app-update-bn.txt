@@ -1,3 +1,6 @@
+• ঠিক করা হয়েছে 6.5.1 — ভিডিও কলে নিজের preview-তে tap করে বড়/ছোট বদলালে আর crash হবে না।
+• ঠিক করা হয়েছে — আপনার পোস্ট আবার পাবলিক: একটা field-name bug-এ সব নতুন পোস্ট feed থেকে লুকিয়ে যাচ্ছিল, আর "শুধু আমি" পোস্ট এখন সত্যিই private। পুরনো পোস্ট অ্যাপ খুললেই নিজে থেকে ফিরে আসবে।
+• Profile drawer আবার পরিষ্কার — বাড়তি option গুলো Profile & settings-এ সরানো হয়েছে (AI Studio Smart tools-এ; Sign out ও version More-এ)।
 • নতুন 6.5 — Link Reels: অ্যাডমিন একসাথে অনেক YouTube/TikTok/Vimeo/Dailymotion লিংক যোগ করতে পারবেন (Admin → Reels & TikTok → Admin Reels Library) — queue, ধীরে ধীরে publish আর প্রতি লিংকের report সহ। User-রা Reels থেকে বা Convo-তে share করে লিংক পাঠাতে পারবে, অ্যাডমিন approve করলেই যাবে।
 • Reels বাটন নতুন করে সাজানো: like pop + count, comment, save/bookmark, আসল Convo লিংকসহ share, overflow menu আর creator-এর নাম। Embed reel muted চলবে, tap করলে sound।
 • Profile drawer: avatar-এ tap করলেই পাশ থেকে glass panel আসবে — Premium card, unread badge-সহ menu, Dark mode toggle আর Language; টেনে বন্ধ করা যায়।

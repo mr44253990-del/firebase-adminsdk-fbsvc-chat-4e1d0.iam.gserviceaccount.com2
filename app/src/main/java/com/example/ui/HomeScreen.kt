@@ -590,7 +590,7 @@ fun HomeScreen(
                             Modifier
                                 .align(Alignment.CenterStart)
                                 .offset(x = indicatorX + 5.dp)
-                                .width(slotWidth - 10.dp)
+                                .width((slotWidth - 10.dp).coerceAtLeast(0.dp))
                                 .height(54.dp)
                                 .graphicsLayer { alpha = indicatorAlpha }
                                 .clip(RoundedCornerShape(27.dp))
@@ -1444,6 +1444,14 @@ fun HomeScreen(
                                 accent = Color(0xFF00A3A3),
                                 onClick = { settingsPage = "smart" }
                             )
+                            SettingsHubDivider()
+                            SettingsHubRow(
+                                icon = Icons.Default.AutoAwesome,
+                                title = "AI Studio",
+                                subtitle = "Rewrite, translate, captions and reply ideas",
+                                accent = Color(0xFF8B7BFF),
+                                onClick = { AppNav.open("ai_studio") }
+                            )
                         }
 
                         var showChatBackup by remember { mutableStateOf(false) }
@@ -1563,6 +1571,22 @@ fun HomeScreen(
                                 subtitle = "Plans and exclusive features",
                                 accent = Color(0xFFD18B12),
                                 onClick = onPremium
+                            )
+                            SettingsHubDivider()
+                            SettingsHubRow(
+                                icon = Icons.Default.NewReleases,
+                                title = "Convo Chat v" + com.example.BuildConfig.VERSION_NAME,
+                                subtitle = "Made with love by Rakib — tap for what's new",
+                                accent = Color(0xFFFF6FB5),
+                                onClick = { AppNav.open("whats_new") }
+                            )
+                            SettingsHubDivider()
+                            SettingsHubRow(
+                                icon = Icons.Default.Logout,
+                                title = "Sign out",
+                                subtitle = "Sign out of this account on this phone",
+                                accent = Color(0xFFE11D48),
+                                onClick = { viewModel.logout { onSignOut() } }
                             )
                         }
                         } else {
@@ -3385,12 +3409,7 @@ fun HomeScreen(
         onProfileSettings = { viewModel.setCurrentTab(4) },
         onDiscover = { viewModel.setCurrentTab(5) },
         onPermissions = { AppNav.open("permissions") },
-        onSmartHub = { AppNav.open("smart_hub") },
-        onAiStudio = { AppNav.open("ai_studio") },
-        onWhatsNew = { AppNav.open("whats_new") },
-        onAdminAnalytics = { viewModel.setCurrentTab(7) },
-        onAdminCenter = { viewModel.setCurrentTab(3) },
-        onSignOut = { viewModel.logout { onSignOut() } }
+        onAdminCenter = { viewModel.setCurrentTab(3) }
     )
 
 }

@@ -4,6 +4,34 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AD. Version 6.5.1 — hotfix: call crash, public posts, clean drawer (2026-12-15)
+
+Phone-tested on Infinix X6836 (Android 13); three reports fixed. Worker API 58.
+
+- **Crash:** call preview swap spring (22dp -> 0dp, damping .82) undershot to
+  about -0.24dp and RoundedCornerShape threw "Corner size in Px can't be
+  negative". Radius clamped with coerceAtLeast(0.dp) in CallScreen
+  SwapVideoContainer (+ size clamp). Whole-codebase audit of animated
+  corner/size/alpha/scale: only proven crash site; cheap guards added for
+  drawer scrim alpha, onboarding dot width, chat preview fill fraction and
+  bottom-nav slot width. Everything else verified safe (tween or margin).
+- **Posts not public (root cause):** createPost wrote .set(post); Firestore
+  bean mapping strips the is- prefix, so docs carried "private"/"reel" and
+  never "isPrivate"/"isReel". The v6.3 feed query whereEqualTo("isPrivate",
+  false) matched nothing — every native post/reel was invisible in the feed,
+  and "Only me" posts were not actually private. Fix: explicit map write with
+  isPrivate/isReel/isAdminReel (+ legacy dual-write), parse fallback to legacy
+  names, own-posts listener (all own posts, self-heals legacy docs on open),
+  feed fallback query when the composite index is missing, write-failure
+  toast, clearer Public/Only-me chip (BN/EN). Worker public post/reel pages
+  now also honour legacy "private": true (API 58).
+- **Drawer decluttered:** Smart Hub, AI Studio, What's new, Admin analytics,
+  Admin control center rows, Sign out row and version footer removed from the
+  profile drawer (back to the reference look). AI Studio -> Settings > Smart
+  tools; version + Sign out -> Settings > More (visible rows); Smart Hub /
+  What's new already in Settings; Admin analytics via Admin center menu;
+  Admin center via drawer header shield. No feature lost.
+
 ## AC. Version 6.5.0 — Link Reels + drawer + call fixes (2026-12-15)
 
 Research: `docs/RESEARCH-2026-12-15-V65.md` (4-agent audit). Worker API 57.
