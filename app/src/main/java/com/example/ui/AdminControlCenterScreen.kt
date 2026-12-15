@@ -88,6 +88,9 @@ fun AdminControlCenterScreen(
     val globalSoundUrls by viewModel.globalSoundUrls.collectAsState()
 
     var selectedPage by rememberSaveable { mutableStateOf("dashboard") }
+    LaunchedEffect(AgentPanelNav.open) {
+        if (AgentPanelNav.open) { AgentPanelNav.open = false; selectedPage = "ai_agent_api" }
+    }
     // Hoisted so returning from a sub-page restores the dashboard position instead of jumping to the top.
     val dashboardScroll = rememberSaveable(saver = androidx.compose.foundation.ScrollState.Saver) { androidx.compose.foundation.ScrollState(0) }
     BackHandler(enabled = selectedPage != "dashboard") { selectedPage = "dashboard" }
@@ -230,6 +233,7 @@ fun AdminControlCenterScreen(
         AdminMenuEntry("power", "Power tools", "Broadcast push, live switches, reminders, typing sound", Icons.Outlined.Bolt, Color(0xFFFF6D00)),
         AdminMenuEntry("cloud_db", "Cloud backup", "Text messages in Cloudflare D1 · on/off · test", Icons.Outlined.Cloud, Color(0xFFF38020), if (cloudDbOn) "ON" else ""),
         AdminMenuEntry("ai_autoreply", "AI auto-reply (admin)", "AI answers messages sent to you — server side", Icons.Outlined.SmartToy, Color(0xFF7C4DFF)),
+        AdminMenuEntry("ai_agent_api", "AI Agent API", "API key + ready prompt: AI agent posts TikTok/YouTube reels, calls admin, audit log", Icons.Outlined.SmartToy, Color(0xFF00A3A3), "NEW"),
         AdminMenuEntry("ai_providers", "AI providers & keys", "Update keys, test models, custom providers, hide AI", Icons.Outlined.Key, Color(0xFF7A4FE0)),
         AdminMenuEntry("workers", "Smart worker pool", "3-4 workers all active: weighted random + automatic failover", Icons.Outlined.Hub, Color(0xFF2B7FD9)),
         AdminMenuEntry("insights", "Smart insights", "Segments, sign-up chart, health checks, CSV export", Icons.Outlined.Insights, Color(0xFF00A3A3)),
@@ -711,6 +715,9 @@ fun AdminControlCenterScreen(
                     }
                     "ai_autoreply" -> {
                         AdminPanelCard("AI auto-reply", "When ON, messages to the admin get an AI answer from the server", Icons.Outlined.SmartToy) { AdminAiAutoReplyPanel(viewModel) }
+                    }
+                    "ai_agent_api" -> {
+                        AdminPanelCard("AI Agent API", "Generate a key, copy the prompt to any AI agent — it posts reels daily and can call you", Icons.Outlined.SmartToy) { AdminAiAgentApiPanel(viewModel) }
                     }
                     "staff" -> {
                         AdminPanelCard("Sub-admins & roles", "Give trusted people only the access they need", Icons.Outlined.AdminPanelSettings) { AdminStaffPanel(users) }

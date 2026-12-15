@@ -143,6 +143,11 @@ class MainActivity : FragmentActivity() {
         // entered PiP and the user returns here via the notification, clear the stale
         // flag so the call screen shows its controls instead of PiP content.
         com.example.call.CallPipState.syncWithHost(this)
+        // Never stay screenshot-blocked after returning to the app: if the user turned
+        // screenshot protection off, clear any stale FLAG_SECURE right away.
+        if (!com.example.security.PrivacyPreferences.load(this).preventScreenshotOnSensitiveScreens) {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
@@ -236,6 +241,7 @@ class MainActivity : FragmentActivity() {
     private val pendingPairCode = MutableStateFlow<String?>(null)
     private val pendingGroupChatId = MutableStateFlow<String?>(null)
     private val pendingActivityCenter = MutableStateFlow(false)
+    private val pendingAgentPanel = MutableStateFlow(false)
 
     /** A push for another saved account on this device: switch first, then open the chat / call. */
     data class SwitchAccountRequest(val accountUid: String, val openChatWith: String? = null, val callIntent: Intent? = null)
@@ -267,6 +273,7 @@ class MainActivity : FragmentActivity() {
             type == null && senderId != null -> pendingChatSenderId.value = senderId
             type == "message" || type == "online_alert" -> if (senderId != null) pendingChatSenderId.value = senderId
             type == "group_message" && targetId != null -> pendingGroupChatId.value = targetId
+            type == "agent_call_request" || type == "agent_message" -> pendingAgentPanel.value = true
             type != null -> pendingActivityCenter.value = true
         }
     }
@@ -393,6 +400,12 @@ class MainActivity : FragmentActivity() {
             MyApplicationTheme(themeType = if (newDesign) "dark liquid glass" else currentTheme) {
                 val appLocked by AppLockManager.locked.collectAsState()
                 if (appLocked) {
+                    // PIN screen is always screenshot-protected, whatever the toggle says;
+                    // leaving the lock restores the normal (screenshot-friendly) state.
+                    DisposableEffect(Unit) {
+                        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                        onDispose { window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+                    }
                     AppLockScreen(this@MainActivity)
                 } else {
                 val navController = rememberNavController()
@@ -477,6 +490,17 @@ class MainActivity : FragmentActivity() {
                 val knownGroups by viewModel.groupsState.collectAsState()
                 val pendingGroupChat by pendingGroupChatId.collectAsState()
                 val pendingActivity by pendingActivityCenter.collectAsState()
+                val pendingAgent by pendingAgentPanel.collectAsState()
+                LaunchedEffect(pendingAgent, appReady) {
+                    if (pendingAgent && appReady) {
+                        pendingAgentPanel.value = false
+                        com.example.ui.AgentPanelNav.open = true
+                        viewModel.setCurrentTab(3)
+                        if (navController.currentBackStackEntry?.destination?.route != "home") {
+                            navController.navigate("home") { launchSingleTop = true }
+                        }
+                    }
+                }
                 val pendingSwitch by pendingSwitchAccount.collectAsState()
 
                 LaunchedEffect(pendingSenderId, appReady) {

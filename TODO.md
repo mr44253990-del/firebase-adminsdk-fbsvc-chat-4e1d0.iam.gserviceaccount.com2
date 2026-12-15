@@ -4,6 +4,29 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AH. Version 6.7.0 — AI Agent API, screenshot fix, agent call-admin (2026-12-15)
+
+Worker API 61.
+
+- **AI Agent API:** Admin → AI Agent API থেকে TikTok / YouTube / both scope-এর key
+  generate (hash-only store, revoke/regenerate, rate limit + daily cap), ready curl +
+  copy-ready AI prompt (key বসানো), expiry default 2 মাস (1/2/3/কখনো নয়)।
+  Worker: POST /agent/reels (bulk 20, dedupe, oEmbed validate, drip queue),
+  GET /agent/status, POST /agent/call-admin (ringing request screen + chat thread),
+  POST /agent/message, GET /agent/messages।
+- **Audit:** agentAuditLog — আজ/মোট, কোন key, IP, user-agent, provider, সফল/ব্যর্থ;
+  admin panel-এ list/detail। IP শুধু admin দেখে।
+- **Call-admin সৎ সীমা:** live voice নয় — ring + কারণ, Accept করলে agent chat thread।
+- **Screenshot:** root cause ছিল Privacy toggle ON থাকলে chat/call-এ FLAG_SECURE
+  (XOS নীরবে fail করে, preview ঝলক দিয়ে save হয় না) + Conversation settings-এ
+  ভুয়া hardcoded "On" row। এখন আসল toggle ওখানেই, app-lock PIN screen সবসময়
+  protected, group incoming call-এও FLAG_SECURE, app-এ ফিরলে stale flag clear।
+- 🔧 Admin step: Firestore rules publish (agentKeys/agentAuditLog/agentCallRequests/
+  agentThreads — additive; Worker API rules ছাড়াই চলে, admin UI-র জন্য লাগবে)।
+  RTDB rules বদল নেই। Cron `*/15` আগের মতোই দরকার drip/expiry-র জন্য।
+- 📱 Phone retest: key generate → prompt copy → curl দিয়ে test post, call-admin ring,
+  screenshot Home/chat-এ (toggle off/on), audit-এ IP দেখা।
+
 ## AG. Version 6.6.0 — instant/random reels, offline, search, admin expiry (2026-12-15)
 
 Research + agent discussion: docs/RESEARCH-2026-12-15-V66.md. Worker API 60.

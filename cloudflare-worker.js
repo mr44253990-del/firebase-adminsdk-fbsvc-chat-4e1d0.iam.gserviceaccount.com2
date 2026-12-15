@@ -12,10 +12,10 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 60;
+const WORKER_API_VERSION = 61;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
-const WORKER_RELEASE = "6.5.3";
+const WORKER_RELEASE = "6.7.0";
 
 // Optional extra data forwarded to the device (rich image notifications, group calls, …).
 const PUSH_EXTRA_KEYS = ["imageUrl", "roomId", "groupId", "groupName", "memberIds", "videoCall", "probeId", "chatId", "previewKind", "recipientUid"];
@@ -30,7 +30,7 @@ function pushExtras(payload) {
   }
   return out;
 }
-const WORKER_ROUTES = ["web-pair", "push", "sessions", "mfa", "admin", "clouddb", "ai", "ai-search", "media", "presence", "link-preview", "profile", "post", "turn", "sfu", "auto-reply", "gmail-oauth", "public-auth-config", "reels", "embed"];
+const WORKER_ROUTES = ["web-pair", "push", "sessions", "mfa", "admin", "clouddb", "ai", "ai-search", "media", "presence", "link-preview", "profile", "post", "turn", "sfu", "auto-reply", "gmail-oauth", "public-auth-config", "reels", "embed", "agent"];
 
 export default {
   async scheduled(controller, env, ctx) {
@@ -49,7 +49,7 @@ export default {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Media-Tags, X-Media-Title",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Media-Tags, X-Media-Title, X-Agent-Key",
         },
       });
     }
@@ -60,6 +60,11 @@ export default {
     // No auth, no env: provider + video id are strictly validated in reelEmbedPage().
     if (path === "/embed/reel") {
       return reelEmbedPage(request, url);
+    }
+
+    // AI Agent API (v6.7, API 61): API-key auth, before Firebase gate + GET health.
+    if (path.startsWith("/agent/")) {
+      return handleAgentApi(request, env, ctx, url, path);
     }
 
     // Web companion pairing is explicit, short-lived and proxy-only: no Firebase ID/refresh
@@ -4324,6 +4329,246 @@ ${provider === "youtube" ? `<script src="https://www.youtube.com/iframe_api" asy
     headers: reelEmbedHeaders(provider, poster)
   });
 }
+
+// ---- AI Agent API (v6.7, API 61) -----------------------------------------------------
+// Keys are created in the admin app; only the SHA-256 hash of the secret part is stored
+// (agentKeys/{keyId}). The Worker service account bypasses Firestore rules, so scope,
+// rate-limit and audit enforcement all live here. Plain keys are never logged.
+let cachedAdminUid = "";
+function timingSafeEqual(a, b) {
+  const x = String(a || ""), y = String(b || "");
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+function agentIp(request) { return String(request.headers.get("CF-Connecting-IP") || "").slice(0, 64); }
+async function agentAudit(env, ctx, entry) {
+  const write = firestoreSet(env, `agentAuditLog/${crypto.randomUUID().replace(/-/g, "")}`, {
+    at: Date.now(), ...entry
+  }).catch(() => null);
+  if (ctx && ctx.waitUntil) ctx.waitUntil(write); else await write;
+}
+async function agentAuthenticate(request, env) {
+  const raw = String(request.headers.get("X-Agent-Key") || request.headers.get("Authorization") || "")
+    .replace(/^Bearer\s+/i, "").trim();
+  const m = raw.match(/^cck_([a-z0-9]{8,24})_([A-Za-z0-9_-]{20,})$/);
+  if (!m) return { ok: false, status: 401, error: "Missing or malformed API key. Send header: Authorization: Bearer cck_<keyId>_<secret>" };
+  const keyId = m[1];
+  const doc = await firestoreGet(env, `agentKeys/${keyId}`).catch(() => null);
+  if (!doc) return { ok: false, status: 401, error: "Unknown API key" };
+  const hash = await sha256Hex(m[2]);
+  if (!timingSafeEqual(hash, String(doc.keyHash || ""))) return { ok: false, status: 401, error: "Invalid API key" };
+  if (doc.enabled === false || Number(doc.revokedAt || 0) > 0) return { ok: false, status: 403, error: "This API key is revoked/disabled. Ask the admin for a new key." };
+  if (Number(doc.expiresAt || 0) > 0 && Number(doc.expiresAt) <= Date.now()) return { ok: false, status: 403, error: "This API key has expired" };
+  return { ok: true, keyId, key: doc, scopes: Array.isArray(doc.scopes) ? doc.scopes.map(String) : [] };
+}
+async function agentRate(env, keyId, key, kind, amount = 1) {
+  const now = Date.now();
+  const minute = Math.floor(now / 60000), day = Math.floor(now / 86400000), hour = Math.floor(now / 3600000);
+  const doc = await firestoreGet(env, `agentRate/${keyId}`).catch(() => null) || {};
+  const next = {
+    minuteBucket: minute, minuteCount: Number(doc.minuteBucket) === minute ? Number(doc.minuteCount || 0) : 0,
+    dayBucket: day, dayCount: Number(doc.dayBucket) === day ? Number(doc.dayCount || 0) : 0,
+    reelsDayCount: Number(doc.dayBucket) === day ? Number(doc.reelsDayCount || 0) : 0,
+    callsHourBucket: hour, callsHourCount: Number(doc.callsHourBucket) === hour ? Number(doc.callsHourCount || 0) : 0,
+    callsDayCount: Number(doc.dayBucket) === day ? Number(doc.callsDayCount || 0) : 0,
+    lastCallAt: Number(doc.lastCallAt || 0), updatedAt: now
+  };
+  const perMinute = Math.max(1, Math.min(300, Number(key.perMinute || 30)));
+  const reelsPerDay = Math.max(1, Math.min(2000, Number(key.reelsPerDay || 200)));
+  const callsPerDay = Math.max(0, Math.min(100, Number(key.callsPerDay ?? 20)));
+  if (next.minuteCount + 1 > perMinute) return { ok: false, error: `Rate limit: ${perMinute} requests/minute`, retryAfterSeconds: 60 - Math.floor((now % 60000) / 1000) };
+  if (kind === "reels" && next.reelsDayCount + amount > reelsPerDay) return { ok: false, error: `Daily reel cap reached (${reelsPerDay}/day)`, remainingToday: Math.max(0, reelsPerDay - next.reelsDayCount) };
+  if (kind === "call") {
+    if (next.callsHourCount + 1 > 6) return { ok: false, error: "Call limit: 6 per hour" };
+    if (next.callsDayCount + 1 > callsPerDay) return { ok: false, error: `Daily call cap reached (${callsPerDay}/day)` };
+    if (now - next.lastCallAt < 5 * 60 * 1000) return { ok: false, error: "Call cooldown: wait 5 minutes between calls", retryAfterSeconds: Math.ceil((5 * 60 * 1000 - (now - next.lastCallAt)) / 1000) };
+  }
+  next.minuteCount += 1; next.dayCount += 1;
+  if (kind === "reels") next.reelsDayCount += amount;
+  if (kind === "call") { next.callsHourCount += 1; next.callsDayCount += 1; next.lastCallAt = now; }
+  await fsPatch(env, `agentRate/${keyId}`, next).catch(() => null);
+  return { ok: true, reelsRemainingToday: Math.max(0, reelsPerDay - next.reelsDayCount), callsRemainingToday: Math.max(0, callsPerDay - next.callsDayCount) };
+}
+async function agentAdminUid(env) {
+  if (cachedAdminUid) return cachedAdminUid;
+  const cfg = await firestoreGet(env, "app_config/ai_agent_api").catch(() => null);
+  if (cfg && cfg.adminUid) { cachedAdminUid = String(cfg.adminUid); return cachedAdminUid; }
+  cachedAdminUid = await lookupUidByEmail(env, env.ADMIN_EMAIL || "mr4425390@gmail.com").catch(() => "");
+  return cachedAdminUid;
+}
+async function agentPushAdmin(env, data) {
+  const uid = await agentAdminUid(env);
+  if (!uid) return { ok: false, reason: "admin_not_found" };
+  const [tokDoc, profile] = await Promise.all([
+    firestoreGet(env, `fcm_tokens/${uid}`).catch(() => null),
+    firestoreGet(env, `users/${uid}`).catch(() => null)
+  ]);
+  const token = tokDoc && typeof tokDoc.token === "string" ? tokDoc.token
+    : (profile && typeof profile.fcmToken === "string" ? profile.fcmToken : "");
+  if (!token) return { ok: false, reason: "no_device_token", uid };
+  const r = await webPairPushData(env, token, { ...data, recipientUid: uid, sentAt: String(Date.now()) }).catch(() => null);
+  return { ok: !!(r && r.ok), uid };
+}
+async function handleAgentApi(request, env, ctx, url, path) {
+  const ip = agentIp(request);
+  const userAgent = String(request.headers.get("User-Agent") || "").slice(0, 160);
+  try {
+    const auth = await agentAuthenticate(request, env);
+    if (!auth.ok) {
+      await agentAudit(env, ctx, { action: "agent_auth_fail", keyId: "", label: "", ip, userAgent, route: path, status: auth.status, detail: auth.error.slice(0, 200), provider: "", accepted: 0, duplicate: 0, rejected: 0 });
+      return jsonResponse({ success: false, error: auth.error, code: "AGENT_AUTH" }, auth.status);
+    }
+    const { keyId, key, scopes } = auth;
+    const label = String(key.label || "AI Agent").slice(0, 80);
+    const audit = (action, status, detail, extra = {}) =>
+      agentAudit(env, ctx, { action, keyId, label, ip, userAgent, route: path, status, detail: String(detail || "").slice(0, 500), provider: extra.provider || "", accepted: extra.accepted || 0, duplicate: extra.duplicate || 0, rejected: extra.rejected || 0 });
+    const touch = () => fsPatch(env, `agentKeys/${keyId}`, { lastUsedAt: Date.now() }).catch(() => null);
+
+    if (path === "/agent/status" && request.method === "GET") {
+      const rate = await agentRate(env, keyId, key, "status");
+      if (!rate.ok) return jsonResponse({ success: false, error: rate.error, code: "RATE_LIMIT" }, 429);
+      const [queueRows, auditRows] = await Promise.all([
+        firestoreQueryEq(env, "reel_import_queue", "importedBy", `agent:${keyId}`, 200).catch(() => []),
+        firestoreQueryEq(env, "agentAuditLog", "keyId", keyId, 200).catch(() => [])
+      ]);
+      const dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
+      const today = auditRows.map(x => x.data).filter(x => Number(x.at || 0) >= dayStart.getTime());
+      touch();
+      return jsonResponse({ success: true, apiVersion: WORKER_API_VERSION, label, scopes,
+        today: { requests: today.length, accepted: today.reduce((n, x) => n + Number(x.accepted || 0), 0) },
+        totalPosts: Number(key.totalPosts || 0),
+        queue: { queued: queueRows.filter(x => x.data.status === "queued").length,
+                 published: queueRows.filter(x => x.data.status === "published").length },
+        limits: { reelsRemainingToday: rate.reelsRemainingToday, callsRemainingToday: rate.callsRemainingToday } });
+    }
+
+    if (path === "/agent/reels" && request.method === "POST") {
+      const payload = await request.json().catch(() => ({}));
+      const rawList = Array.isArray(payload.links) ? payload.links.map(String)
+        : Array.isArray(payload.urls) ? payload.urls.map(String)
+        : String(payload.text || "").split(/\r?\n/);
+      const links = [...new Set(rawList.map(s => s.trim()).filter(s => s && !s.startsWith("#")))].slice(0, 20);
+      if (!links.length) return jsonResponse({ success: false, error: "Send JSON: {\"links\":[\"https://www.tiktok.com/@user/video/123\", ...]} (max 20 per request)" }, 400);
+      const rate = await agentRate(env, keyId, key, "reels", links.length);
+      if (!rate.ok) { await audit("agent_reels", 429, rate.error); return jsonResponse({ success: false, error: rate.error, code: "RATE_LIMIT", remainingToday: rate.remainingToday }, 429); }
+      const expiryMonths = [0,1,2,3].includes(Number(payload.expiryMonths)) ? Number(payload.expiryMonths)
+        : ([0,1,2,3].includes(Number(key.defaultExpiryMonths)) ? Number(key.defaultExpiryMonths) : 2);
+      const dripPerHour = Math.max(0, Math.min(60, Number(payload.dripPerHour ?? 20)));
+      const category = String(payload.category || "funny").trim().slice(0, 40);
+      const adminUid = await agentAdminUid(env);
+      const profile = adminUid ? await firestoreGet(env, `users/${adminUid}`).catch(() => null) || {} : {};
+      const publisher = { uid: adminUid, name: String(profile.name || "Convo Admin").slice(0, 80), pic: String(profile.profileImageUrl || "").slice(0, 600) };
+      const now = Date.now();
+      const intervalMs = dripPerHour > 0 ? Math.round(3600000 / dripPerHour) : 0;
+      const results = await mapLimit(links, 5, async (link, index) => {
+        try {
+          const parsed = reelParse(link);
+          if (!parsed) return { url: link, status: "rejected", reason: "Not a supported TikTok/YouTube video link" };
+          if (!scopes.includes(`reels:${parsed.provider}`)) return { url: link, status: "rejected", reason: `This key has no ${parsed.provider} scope` };
+          const item = await buildReelQueueItem(env, link, {
+            status: "queued", publishAt: now + index * intervalMs, category, postEverywhere: false,
+            importedBy: `agent:${keyId}`, submittedBy: "", submittedByName: label, publisher,
+            expiresAfterMonths: expiryMonths
+          });
+          if (!item) return { url: link, status: "rejected", reason: "Could not validate this video (private, deleted, or bad link)" };
+          const created = await fsCreateOnly(env, `reel_import_queue/${item.id}`, item);
+          if (!created) return { url: link, status: "duplicate", id: item.id, provider: item.provider, title: item.title };
+          if (dripPerHour <= 0) {
+            const outcome = await publishReelItem(env, item, Date.now(), publisher);
+            return { url: link, status: outcome, id: item.id, provider: item.provider, title: item.title };
+          }
+          return { url: link, status: "queued", id: item.id, provider: item.provider, title: item.title, publishAt: item.publishAt };
+        } catch (error) {
+          return { url: link, status: "rejected", reason: String(error?.message || "Import failed").slice(0, 160) };
+        }
+      });
+      const count = s => results.filter(r => r.status === s).length;
+      const accepted = count("published") + count("queued");
+      if (accepted > 0) {
+        await fsPatch(env, `agentKeys/${keyId}`, { lastUsedAt: now, totalPosts: Number(key.totalPosts || 0) + accepted }).catch(() => null);
+      } else touch();
+      await audit("agent_reels", 200, `${accepted} accepted, ${count("duplicate")} duplicate, ${count("rejected")} rejected, expiry ${expiryMonths}mo, drip ${dripPerHour}/h`,
+        { accepted, duplicate: count("duplicate"), rejected: count("rejected"), provider: [...new Set(results.map(r => r.provider).filter(Boolean))].join(",") });
+      return jsonResponse({ success: true, apiVersion: WORKER_API_VERSION, results,
+        summary: { accepted, published: count("published"), queued: count("queued"), duplicate: count("duplicate"), rejected: count("rejected") },
+        expiryMonths, dripPerHour, reelsRemainingToday: rate.reelsRemainingToday });
+    }
+
+    if (path === "/agent/call-admin" && request.method === "POST") {
+      if (!scopes.includes("call")) return jsonResponse({ success: false, error: "This key has no call scope" }, 403);
+      const cfg = await firestoreGet(env, "app_config/ai_agent_api").catch(() => null);
+      if (cfg && cfg.callAdminEnabled === false) return jsonResponse({ success: false, error: "Call-admin is turned off by the admin" }, 403);
+      const payload = await request.json().catch(() => ({}));
+      const reason = String(payload.reason || payload.message || "AI agent wants to talk").trim().slice(0, 500);
+      const rate = await agentRate(env, keyId, key, "call");
+      if (!rate.ok) { await audit("agent_call", 429, rate.error); return jsonResponse({ success: false, error: rate.error, code: "RATE_LIMIT", retryAfterSeconds: rate.retryAfterSeconds }, 429); }
+      const now = Date.now();
+      const requestId = crypto.randomUUID().replace(/-/g, "").slice(0, 20);
+      await firestoreSet(env, `agentCallRequests/${requestId}`, {
+        id: requestId, keyId, label, reason, status: "pending", createdAt: now, updatedAt: now,
+        respondedAt: 0, responseNote: "", ip, userAgent, threadId: keyId
+      });
+      await firestoreSet(env, `agentThreads/${keyId}`, {
+        id: keyId, keyId, label, status: "open", createdAt: now, updatedAt: now,
+        lastMessage: reason, lastSender: "agent"
+      }).catch(() => null);
+      await firestoreSet(env, `agentThreads/${keyId}/messages/${requestId}`, {
+        id: requestId, sender: "agent", text: `📞 Call request: ${reason}`, createdAt: now, readAt: 0, status: "sent"
+      }).catch(() => null);
+      const push = await agentPushAdmin(env, {
+        title: `📞 ${label} is calling`, body: reason,
+        senderId: `agent:${keyId}`, senderName: label, senderProfileUrl: "",
+        notificationType: "agent_call_request", targetId: requestId
+      });
+      touch();
+      await audit("agent_call", 200, reason, { accepted: 1 });
+      return jsonResponse({ success: true, requestId, status: "pending", adminNotified: push.ok,
+        note: "The admin got a ringing call-request. If accepted, continue with POST /agent/message — replies appear in the same thread. This is not a live voice call yet.",
+        callsRemainingToday: rate.callsRemainingToday });
+    }
+
+    if (path === "/agent/message" && request.method === "POST") {
+      if (!scopes.includes("message") && !scopes.includes("call")) return jsonResponse({ success: false, error: "This key has no message scope" }, 403);
+      const payload = await request.json().catch(() => ({}));
+      const text = String(payload.text || payload.message || "").trim().slice(0, 4000);
+      if (!text) return jsonResponse({ success: false, error: "Send JSON: {\"text\":\"...\"}" }, 400);
+      const rate = await agentRate(env, keyId, key, "message");
+      if (!rate.ok) return jsonResponse({ success: false, error: rate.error, code: "RATE_LIMIT" }, 429);
+      const now = Date.now();
+      const id = crypto.randomUUID().replace(/-/g, "").slice(0, 20);
+      await firestoreSet(env, `agentThreads/${keyId}`, {
+        id: keyId, keyId, label, status: "open", createdAt: now, updatedAt: now, lastMessage: text, lastSender: "agent"
+      }).catch(() => null);
+      await firestoreSet(env, `agentThreads/${keyId}/messages/${id}`, {
+        id, sender: "agent", text, createdAt: now, readAt: 0, status: "sent"
+      });
+      const push = await agentPushAdmin(env, {
+        title: `🤖 ${label}`, body: text.slice(0, 180),
+        senderId: `agent:${keyId}`, senderName: label, senderProfileUrl: "",
+        notificationType: "agent_message", targetId: keyId
+      });
+      touch();
+      await audit("agent_message", 200, text.slice(0, 200), { accepted: 1 });
+      return jsonResponse({ success: true, messageId: id, adminNotified: push.ok,
+        note: "Admin replies are visible in Admin → AI Agent API → thread. Poll GET /agent/status for activity." });
+    }
+
+    if (path === "/agent/messages" && request.method === "GET") {
+      const rows = await firestoreListWithIds(env, `agentThreads/${keyId}/messages`).catch(() => []);
+      const messages = rows.map(x => ({ ...x.data, id: x.id }))
+        .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0)).slice(-50)
+        .map(m => ({ id: m.id, sender: m.sender, text: m.text, createdAt: m.createdAt }));
+      return jsonResponse({ success: true, messages });
+    }
+
+    return jsonResponse({ success: false, error: `Unknown agent route ${path}. Use POST /agent/reels, GET /agent/status, POST /agent/call-admin, POST /agent/message, GET /agent/messages` }, 404);
+  } catch (error) {
+    return jsonResponse({ success: false, error: String(error?.message || "Agent API failed").slice(0, 300) }, 500);
+  }
+}
+
 function reelParse(raw) {
   let u;
   try { u = new URL(String(raw || "").trim()); } catch (_) { return null; }

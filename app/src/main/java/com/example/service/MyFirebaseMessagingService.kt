@@ -21,6 +21,7 @@ import com.example.security.AppLockManager
 import com.example.security.PrivacyPreferences
 import com.example.call.IncomingCallActivity
 import com.example.call.IncomingGroupCallActivity
+import com.example.ui.AgentCallActivity
 import com.example.data.AppDatabase
 import com.example.data.CachedMessage
 import com.example.data.Message
@@ -148,7 +149,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             }
             return
         }
-        if (notificationType == "incoming_call" || notificationType == "incoming_video_call") {
+        if (notificationType == "agent_call_request") {
+            sendAgentCallNotification(targetId, senderId.removePrefix("agent:"), senderName, body)
+        } else if (notificationType == "incoming_call" || notificationType == "incoming_video_call") {
             // The same call can be announced more than once (push retry, realtime channel). A repeat
             // used to restart the incoming screen and write "ringing" over a call that was already
             // connected — which threw the user out of the call they had just answered.
@@ -262,6 +265,52 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .build()
+
+
+    /** AI agent call-request: ringing full-screen screen, Accept opens the agent chat thread. */
+    private fun sendAgentCallNotification(requestId: String, keyId: String, label: String, reason: String) {
+        val channelId = "convo_agent_v1"
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(channelId, "Convo Chat • AI Agent", NotificationManager.IMPORTANCE_HIGH).apply {
+                    description = "AI agent call requests and messages to the admin"
+                    enableVibration(true)
+                    vibrationPattern = longArrayOf(0, 300, 120, 300)
+                }
+            )
+        }
+        val fullScreen = Intent(this, AgentCallActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("requestId", requestId)
+            putExtra("keyId", keyId)
+            putExtra("label", label)
+            putExtra("reason", reason)
+        }
+        val pending = PendingIntent.getActivity(
+            this, ("agent_call_" + requestId).hashCode(), fullScreen,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setContentTitle("📞 $label is calling")
+            .setContentText(reason)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(reason))
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+            .setTimeoutAfter(45_000)
+            .setContentIntent(pending)
+        val canFullScreen = Build.VERSION.SDK_INT < 34 ||
+            runCatching { manager.canUseFullScreenIntent() }.getOrDefault(false)
+        if (canFullScreen) builder.setFullScreenIntent(pending, true)
+        manager.notify(("agent_call_" + requestId).hashCode(), builder.build())
+        // Foreground app: open the ringing screen directly (full-screen intent is for locked/dark).
+        if (com.example.service.ActiveChatState.appVisible) {
+            runCatching { startActivity(fullScreen) }
+        }
+    }
 
     private fun sendIncomingCallNotification(callId: String, callerId: String, callerName: String, callerImage: String, videoCall: Boolean) {
         if (callId.isBlank()) return
@@ -479,6 +528,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 else NotificationStyle("convo_messages_v1", "Messages", longArrayOf(0, 120, 70, 150), NotificationCompat.CATEGORY_MESSAGE)
             "friend_request", "friend_accepted", "message_request", "message_accepted" ->
                 NotificationStyle("convo_requests_v1", "Requests", longArrayOf(0, 220, 100, 220), NotificationCompat.CATEGORY_SOCIAL)
+            "agent_call_request", "agent_message" -> NotificationStyle("convo_agent_v1", "AI Agent", longArrayOf(0, 300, 120, 300), NotificationCompat.CATEGORY_CALL)
             "admin_broadcast" -> NotificationStyle("convo_announcements_v1", "Announcements", longArrayOf(0, 80, 60, 80), NotificationCompat.CATEGORY_RECOMMENDATION)
             "security_alert" -> NotificationStyle("convo_security_v1", "Security alerts", longArrayOf(0, 300, 120, 300), NotificationCompat.CATEGORY_STATUS)
             else -> NotificationStyle("convo_activity_v1", "Activity", longArrayOf(0, 100), NotificationCompat.CATEGORY_SOCIAL)
@@ -594,6 +644,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                     "convo_requests_v1" -> "Friend and message requests"
                     "convo_announcements_v1" -> "News and announcements from the Convo Chat team"
                     "convo_security_v1" -> "New sign-ins, 2-step verification and account changes"
+                    "convo_agent_v1" -> "AI agent call requests and messages to the admin"
                     else -> "Reactions, comments, tags and story activity"
                 }
                 when (channelId) {

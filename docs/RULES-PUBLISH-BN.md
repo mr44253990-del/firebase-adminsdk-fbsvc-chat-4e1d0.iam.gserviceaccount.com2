@@ -1,6 +1,13 @@
 # Rules Publish Guide — v6.3.0 (বাংলা, ধাপে ধাপে)
 
 
+> **v6.7.0 note:** `firestore.rules`-এ additive agent collection যোগ হয়েছে —
+> `agentKeys` (শুধু hash, admin-only), `agentAuditLog` (admin read-only),
+> `agentCallRequests`, `agentThreads/messages`। Worker দিয়ে Agent API rules
+> publish ছাড়াই চলবে (service account bypass), কিন্তু admin app-এ key
+> generate/audit/call-request দেখতে নতুন rules publish লাগবে।
+> **RTDB rules-এ কোনো বদল নেই।** আগের publish order-ই চলবে।
+>
 > **v6.6.0 note:** `firestore.rules`-এ শুধু একটা additive বদল —
 > `reel_import_queue` create-এর `hasOnly` list-এ `expiresAfterMonths`
 > (মান 0/1/2/3)। Worker দিয়ে import হলে rules লাগে না (service account),
