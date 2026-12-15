@@ -56,13 +56,14 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.ui.theme.MyApplicationTheme
 import com.example.service.CallRingtoneController
-import org.webrtc.SurfaceViewRenderer
 
 class IncomingCallActivity : ComponentActivity() {
     companion object { @Volatile var alive: Boolean = false }
@@ -70,6 +71,14 @@ class IncomingCallActivity : ComponentActivity() {
     override fun onDestroy() {
         alive = false
         super.onDestroy()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // PiP is per-activity but CallPipState is global: re-sync so returning here (or
+        // opening the call in MainActivity after this activity entered PiP) can never
+        // leave a stale "in PiP" flag hiding the controls.
+        CallPipState.syncWithHost(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -265,11 +274,29 @@ fun CallScreen(
     // Video calls: one tap hides/shows every control, double tap flips the camera.
     var controlsVisible by remember { mutableStateOf(true) }
     var showFilters by remember { mutableStateOf(false) }
+    // Tap the small preview to swap main/small pictures; tap again to swap back.
+    var swapped by remember { mutableStateOf(false) }
+    var smallDragging by remember { mutableStateOf(false) }
+    // Leaving and returning to the call always brings the controls back: a hidden-controls
+    // state from before (or a stale PiP flag) must never strand the user without hang-up.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                controlsVisible = true
+                showFilters = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     // Comfort options: fill/fit remote video, hide or drag the self-view to any corner.
     var fillVideo by remember { mutableStateOf(true) }
     var showSelfView by remember { mutableStateOf(true) }
     var selfOffset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-    val inPip by CallPipState.inPip.collectAsState()
+    // Only THIS screen's host activity being in PiP counts; a stale global flag set by
+    // another activity (e.g. the incoming-call activity) must not hide the controls.
+    val inPip = rememberHostInPip()
     val screenShareLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
             if (!CallEngine.startScreenShare(result.data!!)) android.widget.Toast.makeText(context, "Could not start screen sharing", android.widget.Toast.LENGTH_LONG).show()
@@ -328,76 +355,124 @@ fun CallScreen(
         if (!effectiveVideo) com.example.ui.LiquidGlassBackground(violet = callPalette.accent, baseAlpha = .62f)
         if (!accepted && incoming) IncomingCallBackdrop(callPalette.accent)
         if (effectiveVideo && accepted) {
-            if (state.remoteCameraOff) {
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(callPalette.background)), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        AsyncImage(remoteImage.ifBlank { null }, remoteName, error = painterResource(R.drawable.img_app_logo), contentScale = ContentScale.Crop, modifier = Modifier.size(150.dp).clip(CircleShape).border(3.dp, callPalette.accent.copy(.82f), CircleShape))
-                        Spacer(Modifier.height(14.dp)); Text("$remoteName turned off the camera", color = Color.White, fontWeight = FontWeight.Bold)
+            // Two persistent, keyed video containers (remote + local). Tapping the small
+            // preview swaps which one is main with a spring bounds animation; the views
+            // themselves are never recreated, so there is no black frame. Both use
+            // TextureVideoRenderer: a SurfaceView cannot be clipped to the small rounded
+            // frame (its corners spill out square) and resizes badly during the swap.
+            val localVisible = !state.cameraOff && !state.screenSharing && showSelfView
+            val effectiveSwapped = swapped && localVisible
+            LaunchedEffect(localVisible) { if (!localVisible) swapped = false }
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val density = androidx.compose.ui.platform.LocalDensity.current
+                val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+                val smallW = 111.dp
+                val smallH = 148.dp
+                val maxDragXPx = with(density) { (maxWidth - smallW - 28.dp).coerceAtLeast(0.dp).toPx() }
+                val maxDragYPx = with(density) { (maxHeight - smallH - topInset - 220.dp).coerceAtLeast(0.dp).toPx() }
+                val smallX = maxWidth - smallW - 14.dp + with(density) { selfOffset.x.toDp() }
+                val smallY = topInset + 14.dp + with(density) { selfOffset.y.toDp() }
+                var offsetAtDragStart by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+                val mainTap: () -> Unit = { controlsVisible = !controlsVisible; if (!controlsVisible) showFilters = false }
+                val mainDoubleTap: () -> Unit = {
+                    if (!CallEngine.state.value.screenSharing && !CallEngine.state.value.cameraOff) {
+                        CallEngine.switchCamera()
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
                     }
                 }
-            } else AndroidView(
-                factory = { ctx -> SurfaceViewRenderer(ctx).also {
-                    it.setEnableHardwareScaler(true)
-                    it.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-                    CallEngine.attachRemoteRenderer(it)
-                } },
-                update = { it.setScalingType(if (fillVideo) org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL else org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT) },
-                modifier = Modifier.fillMaxSize(),
-                onRelease = CallEngine::detachRenderer
-            )
-            if (!state.cameraOff && !state.screenSharing && showSelfView) {
-                val density = androidx.compose.ui.platform.LocalDensity.current
-                val conf = androidx.compose.ui.platform.LocalConfiguration.current
-                // Drag the self-view anywhere; it snaps to the nearest corner when released.
-                val maxX = with(density) { (conf.screenWidthDp.dp - 111.dp - 28.dp).toPx() }.coerceAtLeast(0f)
-                val maxY = with(density) { (conf.screenHeightDp.dp - 148.dp - 220.dp).toPx() }.coerceAtLeast(0f)
-                var dragging by remember { mutableStateOf(false) }
-                val animatedSelf by animateOffsetAsState(selfOffset, spring(dampingRatio = .72f, stiffness = 420f), label = "self_view")
-                AndroidView(
-                    factory = { ctx -> SurfaceViewRenderer(ctx).also {
-                        it.setEnableHardwareScaler(true)
-                        it.setZOrderMediaOverlay(true)
-                        // Fill the frame: with "fit" the camera picture was a different shape from
-                        // its rounded frame and left empty bands at the sides.
-                        it.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                        CallEngine.attachLocalRenderer(it)
-                    } },
-                    modifier = Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars).padding(14.dp)
-                        .offset { (if (dragging) selfOffset else animatedSelf).let { androidx.compose.ui.unit.IntOffset(it.x.toInt(), it.y.toInt()) } }
-                        .pointerInput(maxX, maxY) {
-                            detectDragGestures(
-                                onDragStart = { dragging = true },
-                                onDragEnd = {
-                                    dragging = false
-                                    selfOffset = androidx.compose.ui.geometry.Offset(if (selfOffset.x < -maxX / 2f) -maxX else 0f, if (selfOffset.y > maxY / 2f) maxY else 0f)
-                                },
-                                onDragCancel = { dragging = false }
-                            ) { change, drag ->
-                                change.consume()
-                                selfOffset = androidx.compose.ui.geometry.Offset((selfOffset.x + drag.x).coerceIn(-maxX, 0f), (selfOffset.y + drag.y).coerceIn(0f, maxY))
+                key("remote-video") {
+                    SwapVideoContainer(
+                        isMain = !effectiveSwapped, smallX = smallX, smallY = smallY,
+                        fullW = maxWidth, fullH = maxHeight, dragging = smallDragging, accent = callPalette.accent,
+                        onTapMain = mainTap, onDoubleTapMain = mainDoubleTap,
+                        onDragStartSmall = { offsetAtDragStart = selfOffset; smallDragging = true },
+                        onDragSmall = { drag ->
+                            selfOffset = androidx.compose.ui.geometry.Offset(
+                                (selfOffset.x + drag.x).coerceIn(-maxDragXPx, 0f),
+                                (selfOffset.y + drag.y).coerceIn(0f, maxDragYPx)
+                            )
+                        },
+                        onDragEndSmall = {
+                            smallDragging = false
+                            selfOffset = androidx.compose.ui.geometry.Offset(
+                                if (selfOffset.x < -maxDragXPx / 2f) -maxDragXPx else 0f,
+                                if (selfOffset.y > maxDragYPx / 2f) maxDragYPx else 0f
+                            )
+                        },
+                        onTapSmall = {
+                            smallDragging = false
+                            selfOffset = offsetAtDragStart
+                            swapped = false
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                        }
+                    ) {
+                        AndroidView(
+                            factory = { ctx -> TextureVideoRenderer(ctx).also {
+                                it.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                CallEngine.attachRemoteRenderer(it)
+                            } },
+                            update = { it.setScalingType(if (!effectiveSwapped && !fillVideo) org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT else org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL) },
+                            modifier = Modifier.fillMaxSize(),
+                            onRelease = CallEngine::detachRenderer
+                        )
+                        if (state.remoteCameraOff) {
+                            // Placeholder overlays the (kept-alive) renderer, so toggling the
+                            // camera never recreates the view or flashes black.
+                            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(callPalette.background)), contentAlignment = Alignment.Center) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(10.dp)) {
+                                    AsyncImage(remoteImage.ifBlank { null }, remoteName, error = painterResource(R.drawable.img_app_logo), contentScale = ContentScale.Crop, modifier = Modifier.size(if (effectiveSwapped) 54.dp else 150.dp).clip(CircleShape).border(3.dp, callPalette.accent.copy(.82f), CircleShape))
+                                    if (!effectiveSwapped) {
+                                        Spacer(Modifier.height(14.dp))
+                                        Text("$remoteName turned off the camera", color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                                    }
+                                }
                             }
                         }
-                        // 3:4 portrait frame, the camera's own shape; an even rounded rim with a glow.
-                        .size(width = 111.dp, height = 148.dp)
-                        .shadow(10.dp, RoundedCornerShape(22.dp), ambientColor = callPalette.accent, spotColor = callPalette.accent)
-                        .clip(RoundedCornerShape(22.dp))
-                        .border(2.dp, Brush.linearGradient(listOf(Color.White.copy(.85f), callPalette.accent, Color.White.copy(.35f))), RoundedCornerShape(22.dp)),
-                    onRelease = CallEngine::detachRenderer
-                )
-            }
-            Box(
-                Modifier.fillMaxSize().pointerInput(Unit) {
-                    detectTapGestures(
-                        onTap = { controlsVisible = !controlsVisible; if (!controlsVisible) showFilters = false },
-                        onDoubleTap = {
-                            if (!CallEngine.state.value.screenSharing && !CallEngine.state.value.cameraOff) {
-                                CallEngine.switchCamera()
-                                view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
-                            }
-                        }
-                    )
+                    }
                 }
-            )
+                if (localVisible) key("local-video") {
+                    SwapVideoContainer(
+                        isMain = effectiveSwapped, smallX = smallX, smallY = smallY,
+                        fullW = maxWidth, fullH = maxHeight, dragging = smallDragging, accent = callPalette.accent,
+                        onTapMain = mainTap, onDoubleTapMain = mainDoubleTap,
+                        onDragStartSmall = { offsetAtDragStart = selfOffset; smallDragging = true },
+                        onDragSmall = { drag ->
+                            selfOffset = androidx.compose.ui.geometry.Offset(
+                                (selfOffset.x + drag.x).coerceIn(-maxDragXPx, 0f),
+                                (selfOffset.y + drag.y).coerceIn(0f, maxDragYPx)
+                            )
+                        },
+                        onDragEndSmall = {
+                            smallDragging = false
+                            selfOffset = androidx.compose.ui.geometry.Offset(
+                                if (selfOffset.x < -maxDragXPx / 2f) -maxDragXPx else 0f,
+                                if (selfOffset.y > maxDragYPx / 2f) maxDragYPx else 0f
+                            )
+                        },
+                        onTapSmall = {
+                            smallDragging = false
+                            selfOffset = offsetAtDragStart
+                            swapped = true
+                            controlsVisible = true
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
+                        }
+                    ) {
+                        AndroidView(
+                            factory = { ctx -> TextureVideoRenderer(ctx).also {
+                                // Fill the frame: with "fit" the camera picture was a different
+                                // shape from its rounded frame and left empty bands at the sides.
+                                it.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                                CallEngine.attachLocalRenderer(it)
+                            } },
+                            update = { it.setScalingType(if (effectiveSwapped && !fillVideo) org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FIT else org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL) },
+                            modifier = Modifier.fillMaxSize(),
+                            onRelease = CallEngine::detachRenderer
+                        )
+                    }
+                }
+            }
+            // Camera rail (flip / light / filters) acts on the local camera wherever it is:
+            // it stays on the side both when the self-view is small and when it is main.
             if (controlsVisible && !state.screenSharing && !state.cameraOff) {
                 Column(
                     Modifier.align(Alignment.CenterEnd).padding(end = 12.dp),
@@ -518,8 +593,16 @@ fun CallScreen(
                                         .padding(horizontal = 12.dp, vertical = 8.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    Text(f.emoji, style = MaterialTheme.typography.titleMedium)
-                                    Text(f.label, color = if (selected) Color.Black else Color.White, style = MaterialTheme.typography.labelSmall)
+                                    // Colour-swatch preview of the look (cheap stand-in for a
+                                    // live thumbnail; the self-view itself shows it live).
+                                    Box(
+                                        Modifier.size(36.dp).clip(CircleShape)
+                                            .background(Brush.linearGradient(listOf(Color(f.swatchA), Color(f.swatchB))))
+                                            .border(1.dp, Color.White.copy(alpha = .35f), CircleShape),
+                                        contentAlignment = Alignment.Center
+                                    ) { Text(f.emoji, fontSize = 16.sp) }
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(f.label, color = if (selected) Color.Black else Color.White, style = MaterialTheme.typography.labelSmall, maxLines = 1)
                                 }
                             }
                         }
@@ -618,6 +701,86 @@ fun CallScreen(
                 Text("Encrypted media (WebRTC DTLS-SRTP) • Cloudflare TURN", color = callPalette.accent.copy(.6f), style = MaterialTheme.typography.labelSmall)
             }
         }
+        // Hang-up is never unreachable: with controls hidden (tap to hide), a small End
+        // pill stays on screen. Tapping anywhere else brings the full controls back.
+        if (accepted && effectiveVideo && !controlsVisible) {
+            Row(
+                Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(bottom = 22.dp).clip(CircleShape)
+                    .background(Color(0xFFE53935).copy(alpha = .92f))
+                    .clickable { onEndCall(); onClose() }
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.CallEnd, "End call", tint = Color.White, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("End", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+/**
+ * One side of the main/small video swap. Bounds (position, size, corner radius) animate
+ * with a spring between the full-screen main rect and the small preview rect; the content
+ * (renderer view) is composed once and never recreated, so swapping cannot flash black.
+ * Main: tap toggles controls, double-tap flips the camera. Small: tap swaps, drag moves
+ * it and it snaps to the nearest corner on release.
+ */
+@Composable
+private fun SwapVideoContainer(
+    isMain: Boolean,
+    smallX: Dp,
+    smallY: Dp,
+    fullW: Dp,
+    fullH: Dp,
+    dragging: Boolean,
+    accent: Color,
+    onTapMain: () -> Unit,
+    onDoubleTapMain: () -> Unit,
+    onDragStartSmall: () -> Unit,
+    onDragSmall: (androidx.compose.ui.geometry.Offset) -> Unit,
+    onDragEndSmall: () -> Unit,
+    onTapSmall: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    val boundsSpec: AnimationSpec<Dp> = if (dragging && !isMain) snap() else spring(dampingRatio = .82f, stiffness = 380f)
+    val x by animateDpAsState(if (isMain) 0.dp else smallX, boundsSpec, label = "video_x")
+    val y by animateDpAsState(if (isMain) 0.dp else smallY, boundsSpec, label = "video_y")
+    val w by animateDpAsState(if (isMain) fullW else 111.dp, boundsSpec, label = "video_w")
+    val h by animateDpAsState(if (isMain) fullH else 148.dp, boundsSpec, label = "video_h")
+    val radius by animateDpAsState(if (isMain) 0.dp else 22.dp, spring(dampingRatio = .82f, stiffness = 380f), label = "video_r")
+    Box(
+        Modifier.offset(x, y).size(w, h).zIndex(if (isMain) 0f else 2f)
+            .then(if (!isMain) Modifier.shadow(10.dp, RoundedCornerShape(radius), ambientColor = accent, spotColor = accent) else Modifier)
+            .clip(RoundedCornerShape(radius))
+            .then(
+                if (!isMain) Modifier.border(
+                    2.dp,
+                    Brush.linearGradient(listOf(Color.White.copy(.85f), accent, Color.White.copy(.35f))),
+                    RoundedCornerShape(radius)
+                ) else Modifier
+            )
+            .background(Color.Black)
+    ) {
+        content()
+        // Gesture layer above the renderer view so taps/drags always land here.
+        Box(
+            Modifier.fillMaxSize()
+                .pointerInput(isMain) {
+                    if (isMain) detectTapGestures(onTap = { onTapMain() }, onDoubleTap = { onDoubleTapMain() })
+                    else detectTapGestures(onTap = { onTapSmall() })
+                }
+                .then(
+                    if (!isMain) Modifier.pointerInput(isMain) {
+                        detectDragGestures(
+                            onDragStart = { onDragStartSmall() },
+                            onDragEnd = { onDragEndSmall() },
+                            onDragCancel = { onDragEndSmall() }
+                        ) { change, drag -> change.consume(); onDragSmall(drag) }
+                    } else Modifier
+                )
+        )
     }
 }
 

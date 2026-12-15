@@ -450,6 +450,10 @@ interface CacheDao {
     @Query("SELECT * FROM cached_messages WHERE chatId = :chatId ORDER BY timestamp ASC")
     fun getMessagesForChat(chatId: String): Flow<List<CachedMessage>>
 
+    /** Chat-list row preview: newest message only, instead of streaming the whole chat. */
+    @Query("SELECT * FROM cached_messages WHERE chatId = :chatId ORDER BY timestamp DESC LIMIT 1")
+    fun getLastMessageForChat(chatId: String): Flow<CachedMessage?>
+
     /** Conversation ids ordered by their most recent cached message (newest first). */
     @Query("SELECT chatId FROM cached_messages GROUP BY chatId ORDER BY MAX(timestamp) DESC")
     fun getConversationChatIds(): Flow<List<String>>

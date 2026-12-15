@@ -53,9 +53,13 @@ private val NOVA_PINK = Color(0xFFFF6FB5)
  */
 @Composable
 fun LoginNovaLayer(milk: Boolean, modifier: Modifier = Modifier) {
+    val reduceMotion = rememberReduceMotion()
     val motion = rememberInfiniteTransition(label = "nova")
-    val t by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(48_000, easing = LinearEasing)), label = "nova_t")
-    val glow by motion.animateFloat(.55f, 1f, infiniteRepeatable(tween(2600), RepeatMode.Reverse), label = "nova_glow")
+    val tAnim by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(48_000, easing = LinearEasing)), label = "nova_t")
+    val glowAnim by motion.animateFloat(.55f, 1f, infiniteRepeatable(tween(2600), RepeatMode.Reverse), label = "nova_glow")
+    // Static constellation under reduce-motion (animated values not read at all).
+    val t = if (reduceMotion) .25f else tAnim
+    val glow = if (reduceMotion) .8f else glowAnim
     val ink = if (milk) Color(0xFF3B2F8F) else Color.White
     Canvas(modifier.fillMaxSize()) {
         val w = size.width; val h = size.height
@@ -116,9 +120,11 @@ fun LoginGreetingTypewriter(textColor: Color, softColor: Color) {
             "Private by design. Always yours."
         )
     }
+    val reduceMotion = rememberReduceMotion()
     var index by remember { mutableIntStateOf(0) }
     var shown by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(reduceMotion) {
+        if (reduceMotion) { index = 0; shown = phrases[0].length; return@LaunchedEffect }
         while (true) {
             val phrase = phrases[index]
             for (i in 1..phrase.length) { shown = i; delay(26) }
@@ -128,7 +134,8 @@ fun LoginGreetingTypewriter(textColor: Color, softColor: Color) {
             index = (index + 1) % phrases.size
         }
     }
-    val caret by rememberInfiniteTransition(label = "caret").animateFloat(0f, 1f, infiniteRepeatable(tween(520), RepeatMode.Reverse), label = "caret_a")
+    val caretAnim by rememberInfiniteTransition(label = "caret").animateFloat(0f, 1f, infiniteRepeatable(tween(520), RepeatMode.Reverse), label = "caret_a")
+    val caret = if (reduceMotion) .8f else caretAnim
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(greeting, color = softColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = .4.sp)
         Spacer(Modifier.height(2.dp))
@@ -143,7 +150,7 @@ private data class LoginFeature(val icon: ImageVector, val title: String, val bo
 
 /** Auto-rotating "what's inside" card, so the sign-in screen sells the app while the user decides. */
 @Composable
-fun LoginFeatureCarousel(textColor: Color, softColor: Color, modifier: Modifier = Modifier) {
+fun LoginFeatureCarousel(textColor: Color, softColor: Color, modifier: Modifier = Modifier, paused: Boolean = false) {
     val features = remember {
         listOf(
             LoginFeature(Icons.Default.Groups, "Smart group calls", "A Join bar appears for every member. Add people, switch audio → video.", NOVA_CYAN),
@@ -153,12 +160,21 @@ fun LoginFeatureCarousel(textColor: Color, softColor: Color, modifier: Modifier 
             LoginFeature(Icons.Default.SwitchAccount, "Many accounts, one phone", "Get a Switch prompt when another account receives a call or message.", Color(0xFFFFB03A))
         )
     }
+    val reduceMotion = rememberReduceMotion()
     var index by remember { mutableIntStateOf(0) }
-    LaunchedEffect(Unit) { while (true) { delay(3600); index = (index + 1) % features.size } }
+    // No auto-rotation under reduce-motion, and none while the keyboard is up
+    // (the card is half-covered then; rotating it only costs frames).
+    LaunchedEffect(paused, reduceMotion) {
+        if (paused || reduceMotion) return@LaunchedEffect
+        while (true) { delay(3600); index = (index + 1) % features.size }
+    }
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
         AnimatedContent(
             targetState = index,
-            transitionSpec = { (slideInVertically(tween(420)) { it / 2 } + fadeIn(tween(420))) togetherWith (slideOutVertically(tween(320)) { -it / 2 } + fadeOut(tween(240))) },
+            transitionSpec = {
+                if (reduceMotion) fadeIn(tween(120)) togetherWith fadeOut(tween(120))
+                else (slideInVertically(tween(420)) { it / 2 } + fadeIn(tween(420))) togetherWith (slideOutVertically(tween(320)) { -it / 2 } + fadeOut(tween(240)))
+            },
             label = "login_feature"
         ) { i ->
             val f = features[i]

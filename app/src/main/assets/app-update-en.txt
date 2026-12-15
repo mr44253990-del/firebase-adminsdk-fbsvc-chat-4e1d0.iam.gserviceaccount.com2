@@ -1,3 +1,10 @@
+• NEW 6.5 — Link Reels: admin can import YouTube/TikTok/Vimeo/Dailymotion links in bulk (Admin → Reels & TikTok → Admin Reels Library), with queue, drip publishing and per-link report. Users can submit a link for approval from Reels or by sharing it to Convo.
+• Reels rail rebuilt: like with pop + count, comment, save/bookmark, share with a real Convo link, overflow menu and creator attribution. Embed reels play muted, tap for sound.
+• Profile drawer: tap your avatar — a slide-in glass panel with Premium card, menu rows with unread badge, Dark mode toggle and Language, drag to close.
+• Deep links: shared profile/post/reel/group links now open straight in the app when installed, and a colourful landing page in the browser when not.
+• Chat top bar cleaned: one glass call pill, matching overflow, name gets its space, group bar matches.
+• FIXED calls: leaving a video call and coming back no longer hides every control (hang-up always reachable); self-preview corners now clip inside the rounded frame; tap your preview to swap big/small; 12 distinct camera filters that really apply, with failure notice; lock-screen call notifications hide caller identity when privacy is on.
+• Faster: quicker splash, chat list last-message fix, listeners fully stop on logout/account switch, capped background listeners, skeleton loading, calmer login/banner.
 • NEW 6.4 — Liquid Glass: the bottom navigation is a smart glass capsule with a spring sliding indicator, an unread badge on Chats and a light haptic on tap.
 • Glass now follows your theme and dynamic colour; list cards use a lighter solid surface so scrolling stays smooth.
 • Reduce motion now also stills the create button, logo, waveform and background drift, saving battery.

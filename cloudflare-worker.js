@@ -12,10 +12,10 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 56;
+const WORKER_API_VERSION = 57;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
-const WORKER_RELEASE = "6.3.0";
+const WORKER_RELEASE = "6.5.0";
 
 // Optional extra data forwarded to the device (rich image notifications, group calls, …).
 const PUSH_EXTRA_KEYS = ["imageUrl", "roomId", "groupId", "groupName", "memberIds", "videoCall", "probeId", "chatId", "previewKind", "recipientUid"];
@@ -30,12 +30,15 @@ function pushExtras(payload) {
   }
   return out;
 }
-const WORKER_ROUTES = ["web-pair", "push", "sessions", "mfa", "admin", "clouddb", "ai", "ai-search", "media", "presence", "link-preview", "profile", "post", "turn", "sfu", "auto-reply", "gmail-oauth", "public-auth-config"];
+const WORKER_ROUTES = ["web-pair", "push", "sessions", "mfa", "admin", "clouddb", "ai", "ai-search", "media", "presence", "link-preview", "profile", "post", "turn", "sfu", "auto-reply", "gmail-oauth", "public-auth-config", "reels"];
 
 export default {
   async scheduled(controller, env, ctx) {
-    // Best-effort cleanup of expired presence leases (kept from the legacy gateway).
-    ctx.waitUntil(expireStalePresence(env));
+    // Best-effort cleanup of expired presence leases (kept from the legacy gateway),
+    // plus drip-publishing due reel_import_queue items (v6.5). NOTE: scheduled() only
+    // runs when a Cron Trigger is enabled for this Worker in the Cloudflare dashboard
+    // (Workers -> Settings -> Triggers, e.g. "*/15 * * * *"); no trigger exists in-repo.
+    ctx.waitUntil(Promise.allSettled([expireStalePresence(env), dripPublishReels(env)]));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1016,22 +1019,113 @@ export default {
       }
     }
 
+    // Verified App Links: Android fetches this to confirm the https intent
+    // filters in the manifest really belong to the release-signed app.
+    if (request.method === "GET" && path === "/.well-known/assetlinks.json") {
+      return new Response(JSON.stringify([{
+        relation: ["delegate_permission/common.handle_all_urls"],
+        target: { namespace: "android_app", package_name: APP_PACKAGE, sha256_cert_fingerprints: [RELEASE_SHA256] }
+      }]), {
+        headers: { "Content-Type": "application/json", "Cache-Control": "public,max-age=3600", "Access-Control-Allow-Origin": "*" }
+      });
+    }
+
+    // Reel landing page (/reel/{id}): preview + Open in App, no auto-redirect.
+    if (request.method === "GET" && path.startsWith("/reel/")) {
+      const reelId = decodeURIComponent(path.slice(6));
+      if (!/^[A-Za-z0-9_-]{4,160}$/.test(reelId)) return htmlResponse("Invalid reel link", 400);
+      try {
+        const post = await firestoreGet(env, `posts/${reelId}`);
+        if (!post || post.isPrivate === true) {
+          return landingResponse(landingPage({
+            title: "Convo Chat Reel",
+            description: "Watch reels, chat and call on Convo Chat.",
+            body: `<div class="logo">C</div><h1>Convo <span class="grad">Reels</span></h1>
+<p class="lead">This reel is private or no longer available. Open Convo Chat to watch more.</p>
+<a class="btn" href="${appIntentLink(env, `reel/${encodeURIComponent(reelId)}`)}">Open in Convo Chat</a>
+<a class="btn gold" href="${escapeHtml(appDownloadUrl(env))}">Download the app</a>`
+          }), 404);
+        }
+        const title = String(post.title || post.text || `${post.senderName || "Someone"}'s reel`).slice(0, 140);
+        const description = String(post.text || "Watch this reel on Convo Chat").slice(0, 240);
+        const image = safeHttpsUrl(post.thumbnailUrl || post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : ""));
+        const video = safeHttpsUrl(post.videoUrl);
+        return landingResponse(landingPage({
+          title: `${title} — Convo Chat`,
+          description,
+          image,
+          ogType: "video.other",
+          body: `${video
+            ? `<video class="media" controls preload="metadata" ${image ? `poster="${escapeHtml(image)}"` : ""}><source src="${escapeHtml(video)}"></video>`
+            : image ? `<img class="media" src="${escapeHtml(image)}" alt="">` : `<div class="logo">▶</div>`}
+<h1>${escapeHtml(title)}</h1>
+<p class="lead">${escapeHtml(description)}</p>
+<p class="meta">by ${escapeHtml(String(post.senderName || post.authorName || "Convo Chat user").slice(0, 80))}</p>
+<a class="btn" href="${appIntentLink(env, `reel/${encodeURIComponent(reelId)}`)}">Open in Convo Chat</a>
+<a class="btn ghost" href="${escapeHtml(appDownloadUrl(env))}">Get the Android app</a>`
+        }));
+      } catch (e) { return htmlResponse("Could not load this reel", 500); }
+    }
+
+    // Group landing page (/group/{id}): basic info only — never the member list.
+    if (request.method === "GET" && path.startsWith("/group/")) {
+      const groupId = decodeURIComponent(path.slice(7));
+      if (!/^[A-Za-z0-9_-]{4,160}$/.test(groupId)) return htmlResponse("Invalid group link", 400);
+      try {
+        const group = await firestoreGet(env, `groups/${groupId}`);
+        if (!group) {
+          return landingResponse(landingPage({
+            title: "Convo Chat Group",
+            description: "Chat, call and share with your group on Convo Chat.",
+            body: `<div class="logo">C</div><h1>Convo <span class="grad">Groups</span></h1>
+<p class="lead">This group link is no longer available. Open Convo Chat to find your groups.</p>
+<a class="btn" href="${appIntentLink(env, `group/${encodeURIComponent(groupId)}`)}">Open in Convo Chat</a>
+<a class="btn gold" href="${escapeHtml(appDownloadUrl(env))}">Download the app</a>`
+          }), 404);
+        }
+        const name = String(group.name || "Convo Chat group").slice(0, 120);
+        const description = String(group.description || "Join the conversation on Convo Chat").slice(0, 280);
+        const image = safeHttpsUrl(group.profileUrl);
+        const memberCount = Array.isArray(group.members) ? group.members.length : 0;
+        return landingResponse(landingPage({
+          title: `${name} — Convo Chat group`,
+          description,
+          image,
+          body: `${image ? `<img class="avatar" src="${escapeHtml(image)}" alt="">` : `<div class="logo">👥</div>`}
+<h1>${escapeHtml(name)}</h1>
+<p class="lead">${escapeHtml(description)}</p>
+<div class="stats"><span><b>${memberCount}</b>members</span></div>
+<a class="btn" href="${appIntentLink(env, `group/${encodeURIComponent(groupId)}`)}">Open group in Convo Chat</a>
+<a class="btn ghost" href="${escapeHtml(appDownloadUrl(env))}">Get the Android app</a>
+<p class="foot">Members open straight into the group. Not a member yet? Ask someone in the group to add you.</p>`
+        }));
+      } catch (e) { return htmlResponse("Could not load this group", 500); }
+    }
+
     if (request.method === "GET" && path.startsWith("/post/")) {
       const postId = decodeURIComponent(path.slice(6));
       if (!/^[A-Za-z0-9_-]{4,160}$/.test(postId)) return htmlResponse("Invalid post link", 400);
       try {
         const post = await firestoreGet(env, `posts/${postId}`);
         if (!post || post.isPrivate === true) return htmlResponse("Post not found", 404);
-        const title = escapeHtml(post.title || `${post.senderName || "Someone"} on Convo Chat`);
-        const description = escapeHtml(String(post.text || "Open this post in Convo Chat").slice(0,240));
-        const image = escapeHtml(post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : "") || "");
-        const video = escapeHtml(post.videoUrl || "");
-        const appLink = `convochat://post/${encodeURIComponent(postId)}`;
-        const downloadRaw = env.APP_DOWNLOAD_URL || new URL(request.url).origin;
-        const download = escapeHtml(downloadRaw);
-        const intentLink = `intent://post/${encodeURIComponent(postId)}#Intent;scheme=convochat;package=com.ebchat;S.browser_fallback_url=${encodeURIComponent(downloadRaw)};end`;
-        const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><meta name="description" content="${description}"><meta property="og:site_name" content="Convo Chat"><meta property="og:type" content="article"><meta property="og:title" content="${title}"><meta property="og:description" content="${description}">${image ? `<meta property="og:image" content="${image}">` : ""}<style>body{margin:0;background:#070814;color:white;font-family:system-ui;display:grid;place-items:center;min-height:100vh}.c{max-width:620px;margin:20px;padding:28px;border-radius:28px;background:linear-gradient(145deg,#211c45,#08192b);border:1px solid #806fff77}img,video{width:100%;max-height:420px;object-fit:cover;border-radius:20px;background:#000}a{display:block;margin-top:12px;padding:14px;border-radius:999px;text-align:center;color:white;text-decoration:none;font-weight:800;background:linear-gradient(90deg,#6757ff,#ef3fac)}.s{background:#ffffff18}</style></head><body><main class="c">${video ? `<video id="postVideo" controls preload="metadata" poster="${image}"><source src="${video}"></video>` : image ? `<img src="${image}">` : ""}<h1>${title}</h1><p>${description}</p><a id="openApp" href="${intentLink}">Open application</a><a class="s" href="${download}">Download application</a></main><script>document.addEventListener("DOMContentLoaded",()=>{setTimeout(()=>{location.href=${JSON.stringify(intentLink)}},180);const v=document.getElementById("postVideo");if(v)v.addEventListener("play",e=>{if(!v.dataset.asked){e.preventDefault();v.pause();v.dataset.asked="1";if(confirm("For the best experience, open this video in Convo Chat. Open the app now?"))location.href=${JSON.stringify(intentLink)};else v.play()}})})</script></body></html>`;
-        return new Response(html,{headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"public,max-age=300"}});
+        const title = String(post.title || `${post.senderName || "Someone"} on Convo Chat`).slice(0, 140);
+        const description = String(post.text || "Open this post in Convo Chat").slice(0, 240);
+        const image = safeHttpsUrl(post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : "") || post.thumbnailUrl);
+        const video = safeHttpsUrl(post.videoUrl);
+        return landingResponse(landingPage({
+          title,
+          description,
+          image,
+          ogType: "article",
+          body: `${video
+            ? `<video class="media" controls preload="metadata" ${image ? `poster="${escapeHtml(image)}"` : ""}><source src="${escapeHtml(video)}"></video>`
+            : image ? `<img class="media" src="${escapeHtml(image)}" alt="">` : `<div class="logo">C</div>`}
+<h1>${escapeHtml(title)}</h1>
+<p class="lead">${escapeHtml(description)}</p>
+<p class="meta">by ${escapeHtml(String(post.senderName || "Convo Chat user").slice(0, 80))}</p>
+<a class="btn" href="${appIntentLink(env, `post/${encodeURIComponent(postId)}`)}">Open in Convo Chat</a>
+<a class="btn ghost" href="${escapeHtml(appDownloadUrl(env))}">Get the Android app</a>`
+        }));
       } catch(e) { return htmlResponse("Could not load this post",500); }
     }
 
@@ -1043,29 +1137,40 @@ export default {
       const uid = String(url.searchParams.get("uid") || "").trim();
       if (!/^[A-Za-z0-9_-]{6,180}$/.test(uid)) return htmlResponse("Invalid profile link", 400);
       try {
-        const profile = await firestoreGet(env, `users/${uid}`);
+        // Public mirror first (the v6.3 split); canonical doc is the fallback
+        // for profiles that have not mirrored yet.
+        const profile = (await firestoreGet(env, `publicProfiles/${uid}`).catch(() => null))
+          || await firestoreGet(env, `users/${uid}`);
         if (!profile) return htmlResponse("Profile not found", 404);
         if (profile.profileHidden === true || profile.profileVisibility === "hidden") {
           return htmlResponse("This profile is not publicly discoverable", 404);
         }
-        const name = escapeHtml(String(profile.name || profile.username || "Convo Chat user").slice(0, 120));
-        const username = escapeHtml(String(profile.username || "").slice(0, 80));
-        const bio = escapeHtml(String(profile.bio || "Open this profile in Convo Chat").slice(0, 320));
-        const image = escapeHtml(String(profile.profileImageUrl || profile.image || ""));
-        const cover = escapeHtml(String(profile.coverImageUrl || ""));
-        const profileTitle = escapeHtml(String(profile.professionalTitle || ""));
+        const name = String(profile.name || profile.username || "Convo Chat user").slice(0, 120);
+        const username = String(profile.username || "").slice(0, 80);
+        const bio = String(profile.bio || "Open this profile in Convo Chat").slice(0, 320);
+        const image = safeHttpsUrl(profile.profileImageUrl || profile.image);
+        const profileTitle = String(profile.professionalTitle || "").slice(0, 120);
         const friendsCount = Array.isArray(profile.friends) ? profile.friends.length : 0;
         const followersCount = Array.isArray(profile.followers) ? profile.followers.length : 0;
-        const appLink = `convochat://profile?uid=${encodeURIComponent(uid)}`;
-        const fallback = escapeHtml(env.APP_DOWNLOAD_URL || new URL(request.url).origin);
-        const intentLink = `intent://profile?uid=${encodeURIComponent(uid)}#Intent;scheme=convochat;package=com.ebchat;S.browser_fallback_url=${encodeURIComponent(env.APP_DOWNLOAD_URL || new URL(request.url).origin)};end`;
-        // The real web app is the primary action now; the Android app stays secondary.
         const webOrigin = (await webCompanionOrigins(env))[0] || "";
-        const webProfileUrl = webOrigin ? `${webOrigin}/?u=${encodeURIComponent(String(profile.username || uid))}` : "";
-        const primaryHref = webProfileUrl ? escapeHtml(webProfileUrl) : intentLink;
-        const primaryLabel = webProfileUrl ? "Open in Convo Web" : "Open profile in Convo Chat";
-        const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${name} — Convo Chat</title><meta name="description" content="${bio}"><meta property="og:site_name" content="Convo Chat"><meta property="og:type" content="profile"><meta property="og:title" content="${name}${username ? ` (@${username})` : ""}"><meta property="og:description" content="${bio}">${image ? `<meta property="og:image" content="${image}">` : ""}<style>body{margin:0;background:#070814;color:#fff;font-family:system-ui;display:grid;place-items:center;min-height:100vh}.card{width:min(620px,calc(100% - 40px));padding:30px;border-radius:30px;background:linear-gradient(145deg,#211c45,#08192b);border:1px solid #806fff77;box-sizing:border-box;text-align:center;position:relative;overflow:hidden;animation:cardIn .72s cubic-bezier(.2,.8,.2,1) both;box-shadow:0 18px 70px #09001f99}.card:before{content:"";position:absolute;inset:-60% -20%;background:linear-gradient(110deg,transparent 42%,#ffffff22 50%,transparent 58%);transform:translateX(-70%) rotate(8deg);animation:sheen 4.8s ease-in-out infinite;pointer-events:none}.card>*{position:relative;z-index:1}.avatar{width:112px;height:112px;border-radius:50%;object-fit:cover;background:#ffffff18;border:4px solid #ffffff44;animation:avatarPulse 2.8s ease-in-out infinite}.name{font-size:28px;font-weight:800;margin:18px 0 4px}.user{color:#b8b6d8}.bio{color:#e4e1ff;line-height:1.55}.btn{display:block;margin-top:16px;padding:15px;border-radius:999px;text-decoration:none;color:white;font-weight:800;background:linear-gradient(90deg,#6757ff,#ef3fac);transition:transform .2s ease,filter .2s ease}.btn:hover{transform:translateY(-2px);filter:brightness(1.12)}.secondary{background:#ffffff18}.cover{position:absolute;inset:0 0 auto 0;height:132px;background:linear-gradient(115deg,#4b2fd6,#8c3dff 48%,#12b5c9);background-size:cover;background-position:center;opacity:.92}.card{padding-top:150px}.stats{display:flex;gap:22px;justify-content:center;margin:14px 0 4px;color:#cfcbf2;font-size:13px}.stats b{display:block;color:#fff;font-size:18px;font-weight:800}.title{color:#a9e9ff;font-size:13px;margin-top:2px}@keyframes cardIn{from{opacity:0;transform:translateY(18px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}@keyframes sheen{0%,35%{transform:translateX(-75%) rotate(8deg)}70%,100%{transform:translateX(75%) rotate(8deg)}}@keyframes avatarPulse{0%,100%{box-shadow:0 0 0 0 #7ee7ff22}50%{box-shadow:0 0 0 12px #7ee7ff00}}@media (prefers-reduced-motion:reduce){.card,.avatar,.card:before{animation:none}.btn{transition:none}}</style></head><body><main class="card">${cover ? `<div class="cover" style="background-image:url('${cover}')"></div>` : `<div class="cover"></div>`}${image ? `<img class="avatar" src="${image}" alt="${name}">` : `<div class="avatar" aria-hidden="true"></div>`}<div class="name">${name}</div>${username ? `<div class="user">@${username}</div>` : ""}${profileTitle ? `<div class="title">${profileTitle}</div>` : ""}<p class="bio">${bio}</p><div class="stats"><span><b>${friendsCount}</b>friends</span><span><b>${followersCount}</b>followers</span></div><a class="btn" href="${primaryHref}">${primaryLabel}</a><a class="btn secondary" href="${intentLink}">Get the Android app</a></main><script>setTimeout(()=>{location.href=${JSON.stringify(appLink)}},350)</script></body></html>`;
-        return new Response(html, { status: 200, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "public,max-age=120", "Access-Control-Allow-Origin": "*" } });
+        const webProfileUrl = webOrigin ? `${webOrigin}/?u=${encodeURIComponent(username || uid)}` : "";
+        // Open in App stays primary; no auto-redirect fighting web viewing.
+        return landingResponse(landingPage({
+          title: `${name}${username ? ` (@${username})` : ""} — Convo Chat`,
+          description: bio,
+          image,
+          ogType: "profile",
+          body: `${image ? `<img class="avatar" src="${escapeHtml(image)}" alt="">` : `<div class="logo">${escapeHtml(name.charAt(0).toUpperCase() || "C")}</div>`}
+<h1>${escapeHtml(name)}</h1>
+${username ? `<p class="meta">@${escapeHtml(username)}</p>` : ""}
+${profileTitle ? `<p class="meta">${escapeHtml(profileTitle)}</p>` : ""}
+<p class="lead">${escapeHtml(bio)}</p>
+<div class="stats"><span><b>${friendsCount}</b>friends</span><span><b>${followersCount}</b>followers</span></div>
+<a class="btn" href="${appIntentLink(env, `profile?uid=${encodeURIComponent(uid)}`)}">Open profile in Convo Chat</a>
+${webProfileUrl
+  ? `<a class="btn ghost" href="${escapeHtml(webProfileUrl)}">Open in Convo Web</a>`
+  : `<a class="btn ghost" href="${escapeHtml(appDownloadUrl(env))}">Get the Android app</a>`}`
+        }), 200, 120);
       } catch (error) {
         return htmlResponse("Could not load this profile", 500);
       }
@@ -1208,6 +1313,31 @@ export default {
       }
     }
 
+    // Root landing page for browsers. The app's health check also GETs "/" but
+    // sends no text/html Accept header, so it still receives the JSON below;
+    // ?format=json (or ?health=1) forces JSON for humans too.
+    if (request.method === "GET" && path === "/"
+        && url.searchParams.get("format") !== "json" && !url.searchParams.has("health")
+        && String(request.headers.get("Accept") || "").includes("text/html")) {
+      return landingResponse(landingPage({
+        title: "Convo Chat — chat, calls, reels & groups",
+        description: "Convo Chat is a colourful messenger with HD calls, reels, groups, stories and AI tools. Download the Android app.",
+        body: `<div class="logo">C</div>
+<h1>Convo <span class="grad">Chat</span></h1>
+<p class="lead">Chat, call, watch reels and hang out with your people — one colourful app, made with ❤️ by Rakib.</p>
+<a class="btn gold" href="${escapeHtml(appDownloadUrl(env))}">⬇ Download the Android app</a>
+<div class="feats">
+<div class="feat"><b>💬 Chats & groups</b><span>Fast messages, reactions, polls, pinned notes and smart tools.</span></div>
+<div class="feat"><b>📞 HD calls</b><span>Audio and video calls with fun camera looks and group calls.</span></div>
+<div class="feat"><b>🎬 Reels & stories</b><span>Watch and share short videos, stories and posts.</span></div>
+<div class="feat"><b>✨ AI Studio</b><span>Rewrite, translate, captions and a friendly AI assistant.</span></div>
+<div class="feat"><b>🎨 Liquid glass</b><span>Dozens of themes, chat colours and a dark glass design.</span></div>
+<div class="feat"><b>🔒 Your control</b><span>App lock, permission manager and privacy controls.</span></div>
+</div>
+<p class="foot">Free for Android • English & বাংলা</p>`
+      }), 200, 600);
+    }
+
     if (request.method === "GET") {
       let projectId = null;
       let serviceAccountConfigured = false;
@@ -1342,6 +1472,108 @@ export default {
       if(path==="/reports/create") { const id=crypto.randomUUID(); const report={id,reporterId:caller.sub,reporterEmail:caller.email||"",targetUid:String(payload.targetUid||""),category:String(payload.category||"other").slice(0,60),description:String(payload.description||"").slice(0,3000),status:"pending",createdAt:Date.now()}; await firestoreSet(env,`user_reports/${id}`,report); return jsonResponse({success:true,report}); }
       if(path==="/admin/reports/list") { if(!(await callerCan(env,caller,"reports")))return jsonResponse({error:"Admin only"},403); return jsonResponse({success:true,reports:await firestoreList(env,"user_reports")}); }
       if(path==="/admin/user/ban"||path==="/admin/user/unban") { if(!(await callerCan(env,caller,"users")))return jsonResponse({error:"Admin only"},403); const uid=String(payload.uid||""); if(!uid)return jsonResponse({error:"uid required"},400); if(!(await canActOn(env,caller,uid)))return jsonResponse({error:"Only the admin can act on staff accounts"},403); const disabled=path.endsWith("/ban"); const auth=await updateFirebaseAccount(env,uid,{disabled}); await fsPatch(env,`users/${uid}`,{banned:disabled,banReason:String(payload.reason||"").slice(0,500),bannedAt:disabled?Date.now():0}); return jsonResponse({success:auth.ok,disabled,upstreamStatus:auth.status},auth.ok?200:502); }
+
+      // ---- Link import + Reels queue (v6.5, API 57) ----------------------------------
+      // Embed-only: provider + video id are stored, never raw oEmbed HTML, and the app
+      // rebuilds the embed URL from its allowlist. Doc id reel_{provider}_{videoId} is
+      // the dedupe key for both reel_import_queue and posts; publishing is create-only,
+      // so re-importing can never wipe reactions/comments/views. The app sends imports
+      // in small batches (Cloudflare free-plan subrequest limit) — cap stays 500 here.
+      if (path === "/admin/reels/import") {
+        if (!(await callerCan(env, caller, "posts"))) return jsonResponse({ error: "Admin/staff (posts) only" }, 403);
+        const rawList = Array.isArray(payload.urls) ? payload.urls.map(String)
+          : String(payload.text || "").split(/\r?\n/);
+        const urls = [...new Set(rawList.map(s => s.trim()).filter(s => s && !s.startsWith("#")))].slice(0, 500);
+        if (!urls.length) return jsonResponse({ error: "No links found" }, 400);
+        const dripPerHour = Math.max(0, Math.min(600, Number(payload.dripPerHour || 0)));
+        const category = String(payload.category || "").trim().slice(0, 40);
+        const postEverywhere = payload.postEverywhere === true;
+        const profile = await firestoreGet(env, `users/${caller.sub}`).catch(() => null) || {};
+        const publisher = { uid: caller.sub, name: String(profile.name || "Convo Admin").slice(0, 80), pic: String(profile.profileImageUrl || "").slice(0, 600) };
+        const now = Date.now();
+        const intervalMs = dripPerHour > 0 ? Math.round(3600000 / dripPerHour) : 0;
+        const results = await mapLimit(urls, 5, async (url, index) => {
+          try {
+            const item = await buildReelQueueItem(env, url, {
+              status: "queued", publishAt: now + index * intervalMs, category, postEverywhere,
+              importedBy: caller.sub, submittedBy: "", submittedByName: "", publisher
+            });
+            if (!item) return { url, status: "invalid", reason: "Not a YouTube/TikTok/Vimeo/Dailymotion video link" };
+            const created = await fsCreateOnly(env, `reel_import_queue/${item.id}`, item);
+            if (!created) {
+              const existing = await firestoreGet(env, `reel_import_queue/${item.id}`).catch(() => null);
+              if (existing && (existing.status === "rejected" || existing.status === "pending_review")) {
+                // Admin import revives a rejected / user-submitted item into the queue.
+                await fsPatch(env, `reel_import_queue/${item.id}`, { ...item, createdAt: Number(existing.createdAt || now), updatedAt: now });
+              } else {
+                return { url, status: "duplicate", id: item.id, provider: item.provider, title: item.title };
+              }
+            }
+            if (dripPerHour <= 0) {
+              const outcome = await publishReelItem(env, item, Date.now(), publisher);
+              return { url, status: outcome, id: item.id, provider: item.provider, title: item.title };
+            }
+            return { url, status: "queued", id: item.id, provider: item.provider, title: item.title, publishAt: item.publishAt };
+          } catch (error) {
+            return { url, status: "invalid", reason: String(error?.message || "Import failed").slice(0, 160) };
+          }
+        });
+        const count = s => results.filter(r => r.status === s).length;
+        return jsonResponse({ success: true, apiVersion: WORKER_API_VERSION, dripPerHour, results,
+          summary: { published: count("published"), queued: count("queued"), duplicate: count("duplicate"), invalid: count("invalid") } });
+      }
+
+      // Any signed-in user may suggest a link; it lands as pending_review for the admin.
+      if (path === "/reels/submit") {
+        const url = String(payload.url || payload.text || "").trim().slice(0, 2048);
+        if (!url) return jsonResponse({ error: "url required" }, 400);
+        const mine = await firestoreQueryEq(env, "reel_import_queue", "submittedBy", caller.sub, 50).catch(() => []);
+        const dayAgo = Date.now() - 86400000;
+        if (mine.filter(x => Number(x.data.createdAt || 0) >= dayAgo).length >= 10) {
+          return jsonResponse({ error: "Daily limit reached (10 submissions). Try again tomorrow." }, 429);
+        }
+        const profile = await firestoreGet(env, `users/${caller.sub}`).catch(() => null) || {};
+        if (profile.banned === true) return jsonResponse({ error: "Account banned" }, 403);
+        const item = await buildReelQueueItem(env, url, {
+          status: "pending_review", publishAt: 0, category: "", postEverywhere: false,
+          importedBy: "", submittedBy: caller.sub,
+          submittedByName: String(profile.name || "Convo user").slice(0, 80), publisher: null
+        }).catch(() => null);
+        if (!item) return jsonResponse({ error: "That link is not a supported YouTube/TikTok/Vimeo/Dailymotion video" }, 400);
+        const created = await fsCreateOnly(env, `reel_import_queue/${item.id}`, item);
+        if (!created) return jsonResponse({ success: true, status: "duplicate", id: item.id, message: "Already in the library or waiting for review" });
+        return jsonResponse({ success: true, status: "pending_review", id: item.id, message: "Sent for approval" });
+      }
+
+      if (path === "/admin/reels/queue/list") {
+        if (!(await callerCan(env, caller, "posts"))) return jsonResponse({ error: "Admin/staff (posts) only" }, 403);
+        const rows = await firestoreListWithIds(env, "reel_import_queue").catch(() => []);
+        const items = rows.map(x => ({ ...x.data, id: x.id }))
+          .sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)).slice(0, 200);
+        return jsonResponse({ success: true, items });
+      }
+
+      if (path === "/admin/reels/queue/approve" || path === "/admin/reels/queue/publish-now" || path === "/admin/reels/queue/reject") {
+        if (!(await callerCan(env, caller, "posts"))) return jsonResponse({ error: "Admin/staff (posts) only" }, 403);
+        const id = String(payload.id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
+        if (!id) return jsonResponse({ error: "id required" }, 400);
+        const item = await firestoreGet(env, `reel_import_queue/${id}`).catch(() => null);
+        if (!item) return jsonResponse({ error: "Queue item not found" }, 404);
+        if (path.endsWith("/reject")) {
+          if (item.status === "published") return jsonResponse({ error: "Already published — delete the post instead" }, 409);
+          await fsPatch(env, `reel_import_queue/${id}`, { status: "rejected", reviewedBy: caller.sub, updatedAt: Date.now() });
+          return jsonResponse({ success: true, status: "rejected", id });
+        }
+        if (item.status === "published") return jsonResponse({ success: true, status: "duplicate", id });
+        const profile = await firestoreGet(env, `users/${caller.sub}`).catch(() => null) || {};
+        const publisher = { uid: caller.sub, name: String(profile.name || "Convo Admin").slice(0, 80), pic: String(profile.profileImageUrl || "").slice(0, 600) };
+        // Approving may override category / postEverywhere from the admin UI.
+        const merged = { ...item, id,
+          category: payload.category !== undefined ? String(payload.category || "").slice(0, 40) : String(item.category || ""),
+          postEverywhere: payload.postEverywhere !== undefined ? payload.postEverywhere === true : item.postEverywhere === true };
+        const outcome = await publishReelItem(env, merged, Date.now(), publisher);
+        return jsonResponse({ success: true, status: outcome, id });
+      }
 
       // ---- Admin power tools (v4.3.3) -------------------------------------------------
       const isAdminCaller = String(caller.email || "").toLowerCase() === String(env.ADMIN_EMAIL || "mr4425390@gmail.com").toLowerCase();
@@ -2833,6 +3065,63 @@ function base64UrlToBytes(value) {
 
 function escapeHtml(v){return String(v||"").replace(/[&<>"']/g,c=>c==="&"?"&amp;":c==="<"?"&lt;":c===">"?"&gt;":c==='"'?"&quot;":"&#39;");}
 function htmlResponse(m,status=200){return new Response(`<!doctype html><meta name="viewport" content="width=device-width"><body style="background:#080914;color:white;font-family:system-ui;display:grid;place-items:center;height:100vh"><h2>${escapeHtml(m)}</h2></body>`,{status,headers:{"Content-Type":"text/html; charset=utf-8"}});}
+
+// ---- Public landing pages + verified App Links (v6.5) ----------------------
+// The release signing fingerprint is public (it is printed by apksigner in CI);
+// serving it here is what lets Android verify https App Links for com.ebchat.
+const APP_PACKAGE = "com.ebchat";
+const RELEASE_SHA256 = "EC:F8:C9:87:FE:9A:D3:B1:B2:DC:8D:02:05:3C:D7:67:93:E5:3F:4A:E1:97:DF:72:91:E7:C9:23:DE:42:A9:4D";
+const DEFAULT_DOWNLOAD_URL = "https://github.com/mr4425390-del/firebase-adminsdk-fbsvc-chat-4e1d0.iam.gserviceaccount.com2/releases/latest";
+function appDownloadUrl(env) { return String(env.APP_DOWNLOAD_URL || DEFAULT_DOWNLOAD_URL); }
+function safeHttpsUrl(v) { const s = String(v || ""); return /^https:\/\//i.test(s) ? s : ""; }
+// intent:// link that opens the app, falling back to the download page.
+function appIntentLink(env, target) {
+  return `intent://${target}#Intent;scheme=convochat;package=${APP_PACKAGE};S.browser_fallback_url=${encodeURIComponent(appDownloadUrl(env))};end`;
+}
+function landingPage({ title, description, image = "", ogType = "website", body }) {
+  const t = escapeHtml(title), d = escapeHtml(description), img = escapeHtml(safeHttpsUrl(image));
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${t}</title><meta name="description" content="${d}">
+<meta property="og:site_name" content="Convo Chat"><meta property="og:type" content="${escapeHtml(ogType)}">
+<meta property="og:title" content="${t}"><meta property="og:description" content="${d}">
+${img ? `<meta property="og:image" content="${img}"><meta name="twitter:card" content="summary_large_image">` : `<meta name="twitter:card" content="summary">`}
+<meta name="theme-color" content="#17103a">
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#fff;
+background:linear-gradient(130deg,#12082e,#2b1055 34%,#0b2a52 68%,#063b3a);background-size:220% 220%;animation:bg 18s ease-in-out infinite alternate;
+display:grid;place-items:center;padding:22px 16px}
+@keyframes bg{from{background-position:0% 40%}to{background-position:100% 60%}}
+.card{width:min(640px,100%);border-radius:30px;padding:30px 26px;text-align:center;position:relative;overflow:hidden;
+background:linear-gradient(150deg,rgba(43,32,96,.88),rgba(8,25,52,.9));border:1px solid rgba(150,130,255,.45);
+box-shadow:0 24px 80px rgba(2,0,24,.65);animation:in .7s cubic-bezier(.2,.8,.2,1) both}
+@keyframes in{from{opacity:0;transform:translateY(20px) scale(.985)}to{opacity:1;transform:none}}
+.logo{width:76px;height:76px;margin:0 auto 14px;border-radius:24px;display:grid;place-items:center;font-size:38px;font-weight:900;
+background:linear-gradient(135deg,#7c5cff,#ef3fac 55%,#ffb300);box-shadow:0 14px 38px rgba(239,63,172,.4)}
+h1{margin:0 0 8px;font-size:clamp(26px,6vw,38px);line-height:1.15}
+.grad{background:linear-gradient(90deg,#b79cff,#39c8ff,#7CFFC4);-webkit-background-clip:text;background-clip:text;color:transparent}
+p.lead{margin:0 auto 6px;max-width:480px;color:#d9d4ff;line-height:1.6;font-size:16px}
+.btn{display:block;margin-top:14px;padding:15px 20px;border-radius:999px;text-decoration:none;color:#fff;font-weight:800;font-size:16px;
+background:linear-gradient(90deg,#6757ff,#ef3fac);transition:transform .18s ease,filter .18s ease}
+.btn:hover{transform:translateY(-2px);filter:brightness(1.13)}
+.btn.gold{background:linear-gradient(90deg,#ffb300,#ff7a3d);color:#2b1600}
+.btn.ghost{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.25)}
+.feats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:22px 0 6px;text-align:left}
+.feat{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.14);border-radius:18px;padding:14px}
+.feat b{display:block;margin-bottom:4px;font-size:15px}.feat span{color:#c9c3f2;font-size:13px;line-height:1.45}
+.media{width:100%;max-height:440px;object-fit:cover;border-radius:20px;background:#000;margin-bottom:18px}
+.avatar{width:112px;height:112px;border-radius:50%;object-fit:cover;border:4px solid rgba(255,255,255,.35);background:rgba(255,255,255,.15)}
+.meta{color:#b8b6d8;font-size:14px}.stats{display:flex;gap:26px;justify-content:center;margin:14px 0 4px;color:#cfcbf2;font-size:13px}
+.stats b{display:block;color:#fff;font-size:19px}
+.foot{margin-top:20px;color:#9d97c9;font-size:12.5px}
+@media (prefers-reduced-motion:reduce){body,.card{animation:none}.btn{transition:none}}
+</style></head><body><main class="card">${body}</main></body></html>`;
+}
+function landingResponse(html, status = 200, maxAge = 300) {
+  return new Response(html, {
+    status,
+    headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": `public,max-age=${maxAge}`, "Access-Control-Allow-Origin": "*" }
+  });
+}
 function toFV(v){if(v==null)return{nullValue:null};if(typeof v==="string")return{stringValue:v};if(typeof v==="boolean")return{booleanValue:v};if(typeof v==="number")return Number.isInteger(v)?{integerValue:String(v)}:{doubleValue:v};if(Array.isArray(v))return{arrayValue:{values:v.map(toFV)}};if(typeof v==="object")return{mapValue:{fields:Object.fromEntries(Object.entries(v).map(([k,x])=>[k,toFV(x)]))}};return{stringValue:String(v)};}
 function fromFV(v){if(!v)return null;if("stringValue"in v)return v.stringValue;if("integerValue"in v)return Number(v.integerValue);if("doubleValue"in v)return v.doubleValue;if("booleanValue"in v)return v.booleanValue;if("timestampValue"in v)return Date.parse(v.timestampValue);if("nullValue"in v)return null;if(v.arrayValue)return(v.arrayValue.values||[]).map(fromFV);if(v.mapValue)return Object.fromEntries(Object.entries(v.mapValue.fields||{}).map(([k,x])=>[k,fromFV(x)]));return null;}
 let __fsTok={t:"",exp:0};
@@ -3482,6 +3771,225 @@ async function canActOn(env, caller, targetUid) {
   if (targetUid === __adminUidCache || targetUid === caller.sub) return false;
   const t = await firestoreGet(env, `users/${targetUid}`).catch(() => null);
   return !(t && t.staffRole);
+}
+
+
+// ---- Link import + Reels queue helpers (v6.5) --------------------------------------
+// Mirror of ReelLinks in app/src/main/java/com/example/data/Models.kt — keep in sync.
+// Drip publishing runs from scheduled() below, which only fires when a Cron Trigger is
+// enabled for this Worker in the Cloudflare dashboard (Workers → Settings → Triggers,
+// e.g. "*/15 * * * *"). Without it, queued items wait for approve / publish-now.
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i], i); }
+  }));
+  return out;
+}
+async function fetchWithTimeout(url, options = {}, ms = 8000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try { return await fetch(url, { ...options, signal: controller.signal }); }
+  finally { clearTimeout(timer); }
+}
+function reelParse(raw) {
+  let u;
+  try { u = new URL(String(raw || "").trim()); } catch (_) { return null; }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  const host = u.hostname.toLowerCase().replace(/^www\./, "");
+  const parts = u.pathname.split("/").filter(Boolean);
+  if (host === "youtu.be") {
+    const id = parts[0] || "";
+    return /^[A-Za-z0-9_-]{6,20}$/.test(id) ? { provider: "youtube", videoId: id, canonicalUrl: `https://www.youtube.com/watch?v=${id}`, authorHandle: "" } : null;
+  }
+  if (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com")) {
+    const id = (["shorts", "embed", "live", "v"].includes(parts[0]) ? parts[1] : u.searchParams.get("v")) || "";
+    return /^[A-Za-z0-9_-]{6,20}$/.test(id) ? { provider: "youtube", videoId: id, canonicalUrl: `https://www.youtube.com/watch?v=${id}`, authorHandle: "" } : null;
+  }
+  if (host === "tiktok.com" || host.endsWith(".tiktok.com")) {
+    const handle = parts[0] && parts[0].startsWith("@") ? parts[0] : "";
+    let id = "";
+    if (handle && parts[1] === "video") id = parts[2] || "";
+    else if (parts[0] === "v" || parts[0] === "embed") id = (parts[1] || "").split(".")[0];
+    else if (parts[0] === "player" && parts[1] === "v1") id = parts[2] || "";
+    if (/^\d{5,25}$/.test(id)) {
+      return { provider: "tiktok", videoId: id, authorHandle: handle,
+        canonicalUrl: handle ? `https://www.tiktok.com/${handle}/video/${id}` : `https://www.tiktok.com/video/${id}` };
+    }
+    if (host.startsWith("vm.") || host.startsWith("vt.") || (parts.length === 1 && !parts[0].startsWith("@"))) {
+      return { provider: "tiktok", videoId: "", canonicalUrl: `https://${host}${u.pathname}`, authorHandle: "" };
+    }
+    return null;
+  }
+  if (host === "vimeo.com" || host.endsWith(".vimeo.com")) {
+    const id = (parts[0] === "video" ? parts[1] : parts[0]) || "";
+    return /^\d{4,15}$/.test(id) ? { provider: "vimeo", videoId: id, canonicalUrl: `https://vimeo.com/${id}`, authorHandle: "" } : null;
+  }
+  if (host === "dailymotion.com" || host.endsWith(".dailymotion.com") || host === "dai.ly") {
+    const rawId = host === "dai.ly" ? (parts[0] || "") : (parts[0] === "video" ? (parts[1] || "") : "");
+    const id = rawId.split("_")[0];
+    return /^[A-Za-z0-9]{4,15}$/.test(id) ? { provider: "dailymotion", videoId: id, canonicalUrl: `https://www.dailymotion.com/video/${id}`, authorHandle: "" } : null;
+  }
+  return null;
+}
+function reelEmbedUrl(provider, videoId) {
+  if (!/^[A-Za-z0-9_-]{1,30}$/.test(videoId || "")) return "";
+  switch (provider) {
+    case "youtube": return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&mute=1&playsinline=1&rel=0&enablejsapi=1`;
+    case "tiktok": return `https://www.tiktok.com/player/v1/${videoId}?autoplay=1&muted=1&controls=1&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0`;
+    case "vimeo": return `https://player.vimeo.com/video/${videoId}?autoplay=1&muted=1&playsinline=1&loop=1`;
+    case "dailymotion": return `https://www.dailymotion.com/embed/video/${videoId}?autoplay=1&mute=1&playsinline=1`;
+    default: return "";
+  }
+}
+function reelLabel(provider) {
+  return { youtube: "YouTube", tiktok: "TikTok", vimeo: "Vimeo", dailymotion: "Dailymotion" }[provider] || provider;
+}
+async function reelOEmbed(parsed) {
+  const encoded = encodeURIComponent(parsed.canonicalUrl);
+  const endpoint = {
+    youtube: `https://www.youtube.com/oembed?url=${encoded}&format=json`,
+    tiktok: `https://www.tiktok.com/oembed?url=${encoded}`,
+    vimeo: `https://vimeo.com/api/oembed.json?url=${encoded}`,
+    dailymotion: `https://www.dailymotion.com/services/oembed?url=${encoded}&format=json`
+  }[parsed.provider];
+  if (!endpoint) return null;
+  try {
+    const r = await fetchWithTimeout(endpoint, { headers: { "User-Agent": "ConvoChat/6.5 oEmbed importer", Accept: "application/json" } }, 8000);
+    if (!r.ok) return null;
+    return await r.json().catch(() => null);
+  } catch (_) { return null; }
+}
+/** Canonicalize + enrich one link into a reel_import_queue doc, or null when invalid. */
+async function buildReelQueueItem(env, rawUrl, opts) {
+  let parsed = reelParse(rawUrl);
+  if (!parsed) return null;
+  let meta = null;
+  if (!parsed.videoId) {
+    // TikTok short link: follow the redirect server-side first.
+    try {
+      const r = await fetchWithTimeout(parsed.canonicalUrl, { redirect: "follow", headers: { "User-Agent": "ConvoChat/6.5 link resolver" } }, 8000);
+      const resolved = reelParse(r.url);
+      if (resolved && resolved.videoId) parsed = resolved;
+    } catch (_) {}
+  }
+  meta = await reelOEmbed(parsed);
+  if (!parsed.videoId && meta) {
+    // TikTok oEmbed echoes the id inside its embed HTML; we read the id only —
+    // the HTML itself is never stored or rendered.
+    const html = String(meta.html || "");
+    const m = html.match(/data-video-id=["'](\d{5,25})["']/) || html.match(/\/video\/(\d{5,25})/) || html.match(/player\/v1\/(\d{5,25})/);
+    if (m) parsed = { ...parsed, videoId: m[1], canonicalUrl: `https://www.tiktok.com/video/${m[1]}` };
+  }
+  if (!parsed.videoId) return null;
+  const authorName = String(meta?.author_name || parsed.authorHandle || "").slice(0, 120);
+  const title = String(meta?.title || "").trim().slice(0, 300)
+    || (parsed.provider === "tiktok" ? (authorName ? `${authorName} on TikTok` : "TikTok video") : `${reelLabel(parsed.provider)} video`);
+  const thumbnail = /^https:\/\//i.test(String(meta?.thumbnail_url || "")) ? String(meta.thumbnail_url).slice(0, 1000) : "";
+  const now = Date.now();
+  const tags = ["imported", "reel", parsed.provider];
+  if (opts.category) tags.push(opts.category.toLowerCase().replace(/\s+/g, "-").slice(0, 40));
+  return {
+    id: `reel_${parsed.provider}_${parsed.videoId}`,
+    provider: parsed.provider,
+    providerVideoId: parsed.videoId,
+    providerName: reelLabel(parsed.provider),
+    sourceUrl: parsed.canonicalUrl,
+    embedUrl: reelEmbedUrl(parsed.provider, parsed.videoId),
+    title, authorName,
+    authorUrl: /^https:\/\//i.test(String(meta?.author_url || "")) ? String(meta.author_url).slice(0, 600) : "",
+    thumbnailUrl: thumbnail,
+    category: opts.category || "",
+    tags,
+    postEverywhere: opts.postEverywhere === true,
+    status: opts.status,
+    publishAt: Number(opts.publishAt || 0),
+    createdAt: now, updatedAt: now, publishedAt: 0,
+    importedBy: opts.importedBy || "",
+    submittedBy: opts.submittedBy || "",
+    submittedByName: opts.submittedByName || "",
+    // Publisher snapshot: the post is owned by the importing/approving admin, never by
+    // a submitting user (who could otherwise edit/delete it). Filled at publish time
+    // for submissions (publisher null here).
+    senderId: opts.publisher?.uid || "",
+    senderName: opts.publisher?.name || "",
+    senderProfilePic: opts.publisher?.pic || ""
+  };
+}
+/** Create-only Firestore write: false when the doc already exists (dedupe guard). */
+async function fsCreateOnly(env, path, data) {
+  const { a, t } = await fsAuth(env);
+  const fields = Object.fromEntries(Object.entries(data).map(([k, v]) => [k, toFV(v)]));
+  const r = await fetch(
+    `https://firestore.googleapis.com/v1/projects/${a.project_id}/databases/(default)/documents/${path}?currentDocument.exists=false`,
+    { method: "PATCH", headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" }, body: JSON.stringify({ fields }) });
+  if (r.status === 409) return false;
+  if (!r.ok) throw Error(`Firestore create ${r.status}`);
+  return true;
+}
+/**
+ * Publish one queue item as a posts doc. Create-only: an existing post (re-import,
+ * double approve, drip race) is left completely untouched — reactions, comments and
+ * views survive. Returns "published" | "duplicate".
+ */
+async function publishReelItem(env, item, now, publisher) {
+  const post = {
+    senderId: item.senderId || publisher?.uid || "",
+    senderName: item.senderName || publisher?.name || "Convo Admin",
+    senderProfilePic: item.senderProfilePic || publisher?.pic || "",
+    text: item.title || "",
+    title: item.title || "",
+    imageUrl: item.thumbnailUrl || "",
+    imageUrls: item.thumbnailUrl ? [item.thumbnailUrl] : [],
+    audioUrl: "", videoUrl: "",
+    sourceUrl: item.sourceUrl || "",
+    provider: item.provider || "",
+    providerVideoId: item.providerVideoId || "",
+    providerName: item.providerName || reelLabel(item.provider || ""),
+    embedUrl: item.embedUrl || reelEmbedUrl(item.provider || "", item.providerVideoId || ""),
+    authorName: item.authorName || "",
+    authorUrl: item.authorUrl || "",
+    thumbnailUrl: item.thumbnailUrl || "",
+    category: item.category || "",
+    submittedBy: item.submittedBy || "",
+    isAdminReel: true,
+    isReel: true,
+    postEverywhere: item.postEverywhere === true,
+    isPrivate: false,
+    timestamp: now,
+    viewsCount: 0,
+    reactions: {},
+    comments: [],
+    tags: Array.isArray(item.tags) ? item.tags : ["imported", "reel"],
+    taggedUserIds: [],
+    feeling: "", backgroundStyle: "glass", textAnimation: "none",
+    r2ObjectKeys: [], expiresAt: 0, mediaReactions: {},
+    autoGenerated: false, autoPostType: ""
+  };
+  const created = await fsCreateOnly(env, `posts/${item.id}`, post);
+  await fsPatch(env, `reel_import_queue/${item.id}`, {
+    status: "published", publishedAt: now, updatedAt: now, postId: item.id,
+    category: post.category, postEverywhere: post.postEverywhere
+  }).catch(() => null);
+  return created ? "published" : "duplicate";
+}
+/** Cron drip: publish due queued items (oldest first, capped per run). */
+async function dripPublishReels(env) {
+  try {
+    const now = Date.now();
+    const rows = await firestoreQueryEq(env, "reel_import_queue", "status", "queued", 100);
+    const due = rows.map(x => ({ ...x.data, id: x.id }))
+      .filter(x => Number(x.publishAt || 0) <= now)
+      .sort((a, b) => Number(a.publishAt || 0) - Number(b.publishAt || 0))
+      .slice(0, 25);
+    for (const item of due) {
+      const publisher = { uid: item.senderId || item.importedBy || "", name: item.senderName || "Convo Admin", pic: item.senderProfilePic || "" };
+      await publishReelItem(env, item, Date.now(), publisher).catch(() => null);
+    }
+  } catch (_) {
+    // Best-effort: items stay queued for the next cron tick / publish-now.
+  }
 }
 
 // ---- Merged from the legacy firechat-fcm-worker.js (single source of truth) ----

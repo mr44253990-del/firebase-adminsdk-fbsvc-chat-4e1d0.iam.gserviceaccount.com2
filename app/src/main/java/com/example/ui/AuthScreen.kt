@@ -194,10 +194,13 @@ fun AuthScreen(
         }
     }
 
+    val reduceMotion = rememberReduceMotion()
+    val keyboardOpen = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+
     // Dynamic multi-color animated gradient that cycles beautifully
     val infiniteTransition = rememberInfiniteTransition(label = "gradient_colors")
-    
-    val color1 by infiniteTransition.animateColor(
+
+    val color1Anim by infiniteTransition.animateColor(
         initialValue = Color(0xFF673AB7), // Deep Violet
         targetValue = Color(0xFFE91E63),  // Warm Magenta
         animationSpec = infiniteRepeatable(
@@ -206,7 +209,7 @@ fun AuthScreen(
         ),
         label = "color1"
     )
-    val color2 by infiniteTransition.animateColor(
+    val color2Anim by infiniteTransition.animateColor(
         initialValue = Color(0xFF00BCD4), // Neon Teal/Cyan
         targetValue = Color(0xFFFF9800),  // Sunset Gold/Orange
         animationSpec = infiniteRepeatable(
@@ -215,7 +218,7 @@ fun AuthScreen(
         ),
         label = "color2"
     )
-    val color3 by infiniteTransition.animateColor(
+    val color3Anim by infiniteTransition.animateColor(
         initialValue = Color(0xFF3F51B5), // Indigo
         targetValue = Color(0xFF9C27B0),  // Deep Purple
         animationSpec = infiniteRepeatable(
@@ -224,6 +227,9 @@ fun AuthScreen(
         ),
         label = "color3"
     )
+    val color1 = if (reduceMotion) Color(0xFF673AB7) else color1Anim
+    val color2 = if (reduceMotion) Color(0xFF00BCD4) else color2Anim
+    val color3 = if (reduceMotion) Color(0xFF3F51B5) else color3Anim
 
     val loginPrefs = remember { context.getSharedPreferences("convo_login", android.content.Context.MODE_PRIVATE) }
     var milkLook by remember { mutableStateOf(loginPrefs.getBoolean("milk_look", false)) }
@@ -245,22 +251,24 @@ fun AuthScreen(
     // fades and glides up ~460 ms after the screen appears.
     var entered by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { entered = true }
-    val enterAlpha by animateFloatAsState(if (entered) 1f else 0f, tween(420), label = "auth_enter")
-    val enterSlide by animateDpAsState(if (entered) 0.dp else 20.dp, tween(460, easing = FastOutSlowInEasing), label = "auth_slide")
+    val enterAlpha by animateFloatAsState(if (entered) 1f else 0f, if (reduceMotion) snap() else tween(420), label = "auth_enter")
+    val enterSlide by animateDpAsState(if (entered) 0.dp else 20.dp, if (reduceMotion) snap() else tween(460, easing = FastOutSlowInEasing), label = "auth_slide")
 
     val orbTransition = rememberInfiniteTransition(label = "auth_orbs")
-    val orbDrift by orbTransition.animateFloat(
+    val orbDriftAnim by orbTransition.animateFloat(
         initialValue = -18f,
         targetValue = 18f,
         animationSpec = infiniteRepeatable(tween(5200, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "orb_drift"
     )
-    val orbPulse by orbTransition.animateFloat(
+    val orbPulseAnim by orbTransition.animateFloat(
         initialValue = 0.62f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "orb_pulse"
     )
+    val orbDrift = if (reduceMotion) 0f else orbDriftAnim
+    val orbPulse = if (reduceMotion) .8f else orbPulseAnim
 
     val startGoogle: () -> Unit = {
         scope.launch {
@@ -373,7 +381,7 @@ fun AuthScreen(
 
             Spacer(modifier = Modifier.height(12.dp))
             // Rotating highlights of what is new inside the app.
-            LoginFeatureCarousel(lp.text, lp.textSoft, Modifier.fillMaxWidth().widthIn(max = 520.dp))
+            LoginFeatureCarousel(lp.text, lp.textSoft, Modifier.fillMaxWidth().widthIn(max = 520.dp), paused = keyboardOpen)
             Spacer(modifier = Modifier.height(14.dp))
 
             // Firebase Configuration Warning banner
@@ -799,12 +807,13 @@ fun AuthScreen(
                     }
 
                     // Gradient CTA with a soft animated neon edge.
-                    val ctaGlow by infiniteTransition.animateFloat(
+                    val ctaGlowAnim by infiniteTransition.animateFloat(
                         initialValue = .28f,
                         targetValue = .62f,
                         animationSpec = infiniteRepeatable(tween(1800, easing = FastOutSlowInEasing), RepeatMode.Reverse),
                         label = "auth_cta_glow"
                     )
+                    val ctaGlow = if (reduceMotion) .45f else ctaGlowAnim
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()

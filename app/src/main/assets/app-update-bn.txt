@@ -1,3 +1,10 @@
+• নতুন 6.5 — Link Reels: অ্যাডমিন একসাথে অনেক YouTube/TikTok/Vimeo/Dailymotion লিংক যোগ করতে পারবেন (Admin → Reels & TikTok → Admin Reels Library) — queue, ধীরে ধীরে publish আর প্রতি লিংকের report সহ। User-রা Reels থেকে বা Convo-তে share করে লিংক পাঠাতে পারবে, অ্যাডমিন approve করলেই যাবে।
+• Reels বাটন নতুন করে সাজানো: like pop + count, comment, save/bookmark, আসল Convo লিংকসহ share, overflow menu আর creator-এর নাম। Embed reel muted চলবে, tap করলে sound।
+• Profile drawer: avatar-এ tap করলেই পাশ থেকে glass panel আসবে — Premium card, unread badge-সহ menu, Dark mode toggle আর Language; টেনে বন্ধ করা যায়।
+• Deep link: share করা profile/post/reel/group লিংক অ্যাপ থাকলে সরাসরি অ্যাপে খুলবে, না থাকলে browser-এ সুন্দর landing page।
+• চ্যাটের উপরের বার পরিষ্কার: একটা glass call pill, মিলিয়ে overflow, নামের জায়গা ঠিক; group bar-ও একই রকম।
+• কল ঠিক করা হয়েছে: ভিডিও কল থেকে বেরিয়ে ফিরলে আর সব বাটন হারায় না (call কাটা সবসময় যাবে); নিজের preview-র কোণা গোল ফ্রেমের ভেতরেই থাকে; preview-তে tap করলে বড়/ছোট বদলায়; 12টি আলাদা camera filter সত্যিই কাজ করে; privacy চালু থাকলে lock screen-এ caller-এর পরিচয় লুকায়।
+• আরও দ্রুত: splash ছোট, chat list fix, logout/account বদলালে সব listener বন্ধ, skeleton loading, শান্ত login/banner।
 • নতুন 6.4 — Liquid Glass: নিচের navigation এখন স্মার্ট glass capsule — selected tab-এ spring indicator সরে, Chats-এ unread badge, tap-এ হালকা haptic।
 • Glass এখন আপনার theme/dynamic colour অনুযায়ী রঙ বদলায়; list-এর card হালকা solid surface, তাই scroll আরও smooth।
 • Reduce motion এখন create button, logo, waveform আর background drift-ও থামায় — battery বাঁচে।

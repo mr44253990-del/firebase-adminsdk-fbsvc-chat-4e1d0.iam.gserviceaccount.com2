@@ -12,31 +12,68 @@ import org.webrtc.VideoProcessor
 import org.webrtc.VideoSink
 import java.nio.ByteBuffer
 
-/** Live camera filters applied to the outgoing video (and therefore the local preview too). */
-enum class CallFilter(val label: String, val emoji: String) {
-    NONE("Normal", "✨"), BEAUTY("Soft glow", "🌸"), WARM("Warm", "🌅"), COOL("Cool", "❄️"),
-    VIVID("Vivid", "🌈"), MONO("Mono", "🖤"), SEPIA("Vintage", "📜"), NIGHT("Night boost", "🌙"),
-    // v5.0 looks, modelled on the popular Google Photos / Meet styles.
-    PORTRAIT("Portrait light", "💡"), GOLDEN("Golden hour", "🌇"), ROSE("Bloom", "🌷"), FILM("Film", "🎞️"),
-    DRAMA("Drama", "🎭"), NOIR("Noir", "🎬"), PASTEL("Pastel", "🍬"), OCEAN("Ocean", "🌊"),
-    EMERALD("Emerald", "🌿"), SUNSET("Sunset", "🔥"), CYBER("Neon 2050", "🪩"), CRISP("Crisp HD", "🔎"),
-    // v5.7 looks
-    LAVENDER("Lavender", "💜"), MINT("Mint", "🍃"), PEACH("Peach", "🍑"), ARCTIC("Arctic", "🧊"),
-    RETRO("Retro 90s", "📼"), MOODY("Moody", "🌫️"), CANDY("Candy", "🍭"), HDR("HDR pop", "⚡"),
-    FADE("Soft fade", "☁️"), COCOA("Cocoa", "☕"),
-    // v5.8 looks
-    RUBY("Ruby", "❤️‍🔥"), LAGOON("Lagoon", "🩵"), CHAMPAGNE("Champagne", "🥂")
+/**
+ * Live camera filters applied to the outgoing video (and therefore the local preview too).
+ *
+ * v6.5: trimmed from 33 near-duplicate looks to 12 that are visibly different from each
+ * other, each pushed stronger so the change is obvious on a phone screen. [swatchA]/[swatchB]
+ * are ARGB preview colours for the filter chips (a cheap stand-in for a live preview).
+ * Removed names are mapped in [fromName] so any older saved selection still resolves.
+ */
+enum class CallFilter(val label: String, val emoji: String, val swatchA: Long, val swatchB: Long) {
+    NONE("Normal", "✨", 0xFF8E9AAF, 0xFFDDE3EA),
+    BEAUTY("Soft glow", "🌸", 0xFFFFC7D6, 0xFFFFF1E6),
+    GOLDEN("Golden hour", "🌇", 0xFFFF9E4F, 0xFFFFD98A),
+    VIVID("Vivid pop", "🌈", 0xFF00C2FF, 0xFF7C4DFF),
+    MONO("Mono", "🖤", 0xFF3A3A3A, 0xFFBDBDBD),
+    NOIR("Noir", "🎬", 0xFF000000, 0xFF5A5A5A),
+    SEPIA("Vintage", "📜", 0xFF8D5A2B, 0xFFE3C188),
+    OCEAN("Ocean", "🌊", 0xFF0077B6, 0xFF48CAE4),
+    SUNSET("Sunset", "🔥", 0xFFFF512F, 0xFFDD2476),
+    CYBER("Neon night", "🪩", 0xFF00F5D4, 0xFFF15BB5),
+    PASTEL("Pastel", "🍬", 0xFFFBC2EB, 0xFFA6C1EE),
+    NIGHT("Night boost", "🌙", 0xFF1B2A6B, 0xFF6C8CFF);
+
+    companion object {
+        /** Resolve a stored/legacy filter name; unknown or removed looks map to the closest kept one. */
+        fun fromName(name: String?): CallFilter = when (name?.uppercase()) {
+            null, "", "NONE" -> NONE
+            "WARM", "GOLDEN", "PEACH", "CHAMPAGNE", "COCOA" -> GOLDEN
+            "COOL", "ARCTIC", "MINT", "LAGOON" -> OCEAN
+            "PORTRAIT", "ROSE", "FADE" -> BEAUTY
+            "FILM", "RETRO" -> SEPIA
+            "DRAMA", "MOODY" -> NOIR
+            "EMERALD" -> OCEAN
+            "CRISP", "HDR", "CANDY" -> VIVID
+            "LAVENDER" -> PASTEL
+            "RUBY" -> SUNSET
+            else -> entries.firstOrNull { it.name == name.uppercase() } ?: NONE
+        }
+    }
 }
 
 /**
- * Pass-through when [filter] is NONE (zero cost). Otherwise converts the frame to I420 once and
- * edits the planes: chroma for colour looks, a luma lookup table for glow / night boost.
+ * Pass-through when [filter] is NONE or [bypass] is on (screen sharing: the shared screen
+ * must stay true to life) — zero cost. Otherwise converts the frame to I420 once and remaps
+ * each plane through a precomputed 256-entry lookup table, so per-frame work is table reads
+ * only. Tables are built once per filter and cached for the life of the process.
+ *
+ * Failure handling: a frame that fails to process is passed through unfiltered and logged;
+ * after [MAX_FAILURES] in a row the filter turns itself off and [onFailure] fires so the UI
+ * can tell the user and clear its selection instead of silently showing "Normal".
  */
 class CallFilterProcessor : VideoProcessor {
     @Volatile var filter: CallFilter = CallFilter.NONE
-        set(value) { field = value; lut = buildLut(value) }
-    @Volatile private var lut: ByteArray? = null
+        set(value) { field = value; tables = tablesFor(value); failures = 0 }
+    /** True while screen sharing: frames pass through untouched, [filter] is kept for later. */
+    @Volatile var bypass: Boolean = false
+    /** Called once (on the capturer thread) when processing keeps failing and the filter auto-disables. */
+    @Volatile var onFailure: ((CallFilter, Throwable) -> Unit)? = null
+
+    @Volatile private var tables: Tables? = null
+    @Volatile private var failures = 0
     private var sink: VideoSink? = null
+    private val rowBuffer = ThreadLocal<ByteArray>()
 
     override fun setSink(sink: VideoSink?) { this.sink = sink }
     override fun onCapturerStarted(success: Boolean) {}
@@ -45,122 +82,94 @@ class CallFilterProcessor : VideoProcessor {
     override fun onFrameCaptured(frame: VideoFrame) {
         val out = sink ?: return
         val current = filter
-        if (current == CallFilter.NONE) { out.onFrame(frame); return }
-        val processed = runCatching { apply(frame, current) }.getOrNull()
+        val currentTables = tables
+        if (bypass || current == CallFilter.NONE || currentTables == null) { out.onFrame(frame); return }
+        val processed = try {
+            apply(frame, currentTables)
+        } catch (error: Throwable) {
+            failures++
+            Log.w("CALL_FILTER", "Filter $current failed ($failures/$MAX_FAILURES)", error)
+            if (failures >= MAX_FAILURES) {
+                filter = CallFilter.NONE
+                runCatching { onFailure?.invoke(current, error) }
+            }
+            null
+        }
         if (processed == null) { out.onFrame(frame); return }
+        failures = 0
         out.onFrame(processed)
         processed.release()
     }
 
-    private fun apply(frame: VideoFrame, f: CallFilter): VideoFrame {
+    private fun apply(frame: VideoFrame, tables: Tables): VideoFrame {
         val src = frame.buffer.toI420() ?: error("no i420")
         try {
             val w = src.width; val h = src.height
             val dst = JavaI420Buffer.allocate(w, h)
-            val table = lut
-            copyPlane(src.dataY, src.strideY, dst.dataY, dst.strideY, w, h) { if (table != null) table[it.toInt() and 0xFF] else it }
+            copyPlane(src.dataY, src.strideY, dst.dataY, dst.strideY, w, h, tables.y)
             val cw = (w + 1) / 2; val ch = (h + 1) / 2
-            val (uMap, vMap) = chromaMaps(f)
-            copyPlane(src.dataU, src.strideU, dst.dataU, dst.strideU, cw, ch, uMap)
-            copyPlane(src.dataV, src.strideV, dst.dataV, dst.strideV, cw, ch, vMap)
+            copyPlane(src.dataU, src.strideU, dst.dataU, dst.strideU, cw, ch, tables.u)
+            copyPlane(src.dataV, src.strideV, dst.dataV, dst.strideV, cw, ch, tables.v)
             return VideoFrame(dst, frame.rotation, frame.timestampNs)
         } finally { src.release() }
     }
 
-    private inline fun copyPlane(src: ByteBuffer, srcStride: Int, dst: ByteBuffer, dstStride: Int, width: Int, height: Int, map: (Byte) -> Byte) {
-        val row = ByteArray(width)
+    private fun copyPlane(src: ByteBuffer, srcStride: Int, dst: ByteBuffer, dstStride: Int, width: Int, height: Int, table: ByteArray) {
+        var row = rowBuffer.get()
+        if (row == null || row.size < width) { row = ByteArray(width); rowBuffer.set(row) }
         for (y in 0 until height) {
             src.position(y * srcStride); src.get(row, 0, width)
-            for (x in 0 until width) row[x] = map(row[x])
+            for (x in 0 until width) row[x] = table[row[x].toInt() and 0xFF]
             dst.position(y * dstStride); dst.put(row, 0, width)
         }
         src.rewind(); dst.rewind()
     }
 
-    private fun clamp(v: Int): Byte = v.coerceIn(0, 255).toByte()
+    private class Tables(val y: ByteArray, val u: ByteArray, val v: ByteArray)
 
-    private fun chromaMaps(f: CallFilter): Pair<(Byte) -> Byte, (Byte) -> Byte> = when (f) {
-        CallFilter.MONO -> ({ _: Byte -> 128.toByte() }) to ({ _: Byte -> 128.toByte() })
-        CallFilter.SEPIA -> ({ _: Byte -> 112.toByte() }) to ({ _: Byte -> 146.toByte() })
-        CallFilter.WARM -> ({ b: Byte -> clamp((b.toInt() and 0xFF) - 12) }) to ({ b: Byte -> clamp((b.toInt() and 0xFF) + 14) })
-        CallFilter.COOL -> ({ b: Byte -> clamp((b.toInt() and 0xFF) + 16) }) to ({ b: Byte -> clamp((b.toInt() and 0xFF) - 10) })
-        CallFilter.VIVID -> ({ b: Byte -> clamp(128 + (((b.toInt() and 0xFF) - 128) * 14) / 10) }) to ({ b: Byte -> clamp(128 + (((b.toInt() and 0xFF) - 128) * 14) / 10) })
-        CallFilter.BEAUTY -> ({ b: Byte -> b }) to ({ b: Byte -> clamp((b.toInt() and 0xFF) + 4) })
-        CallFilter.PORTRAIT -> shift(-3, 6)
-        CallFilter.GOLDEN -> shift(-18, 16)
-        CallFilter.ROSE -> shift(4, 14)
-        CallFilter.FILM -> saturate(8, -6, 8)
-        CallFilter.DRAMA -> saturate(12, 0, 2)
-        CallFilter.NOIR -> ({ _: Byte -> 128.toByte() }) to ({ _: Byte -> 128.toByte() })
-        CallFilter.PASTEL -> saturate(6, 3, 5)
-        CallFilter.OCEAN -> shift(20, -14)
-        CallFilter.EMERALD -> shift(-10, -14)
-        CallFilter.SUNSET -> saturate(12, -14, 22)
-        CallFilter.CYBER -> saturate(16, 14, 10)
-        CallFilter.CRISP -> saturate(12, 0, 0)
-        CallFilter.LAVENDER -> saturate(9, 12, 8)
-        CallFilter.MINT -> saturate(10, -6, -12)
-        CallFilter.PEACH -> saturate(10, -10, 14)
-        CallFilter.ARCTIC -> saturate(7, 18, -8)
-        CallFilter.RETRO -> saturate(7, -12, 10)
-        CallFilter.MOODY -> saturate(6, 6, -4)
-        CallFilter.CANDY -> saturate(15, 6, 12)
-        CallFilter.HDR -> saturate(14, 0, 0)
-        CallFilter.FADE -> saturate(7, 0, 2)
-        CallFilter.COCOA -> saturate(5, -10, 12)
-        CallFilter.RUBY -> saturate(8, 14, -4)
-        CallFilter.LAGOON -> saturate(8, -14, 10)
-        CallFilter.CHAMPAGNE -> saturate(5, -14, 6)
-        else -> ({ b: Byte -> b }) to ({ b: Byte -> b })
-    }
+    private companion object {
+        const val MAX_FAILURES = 3
+        private val cache = java.util.concurrent.ConcurrentHashMap<CallFilter, Tables>()
 
-    /** Push the two chroma planes (U = blue-yellow, V = red-green axis). */
-    private fun shift(u: Int, v: Int): Pair<(Byte) -> Byte, (Byte) -> Byte> =
-        ({ b: Byte -> clamp((b.toInt() and 0xFF) + u) }) to ({ b: Byte -> clamp((b.toInt() and 0xFF) + v) })
+        fun tablesFor(f: CallFilter): Tables? =
+            if (f == CallFilter.NONE) null else cache.getOrPut(f) { buildTables(f) }
 
-    /** Scale saturation by [tenths]/10 around neutral, then shift. */
-    private fun saturate(tenths: Int, u: Int, v: Int): Pair<(Byte) -> Byte, (Byte) -> Byte> =
-        ({ b: Byte -> clamp(128 + (((b.toInt() and 0xFF) - 128) * tenths) / 10 + u) }) to ({ b: Byte -> clamp(128 + (((b.toInt() and 0xFF) - 128) * tenths) / 10 + v) })
+        fun clamp(v: Int): Byte = v.coerceIn(0, 255).toByte()
+        fun identity(): ByteArray = ByteArray(256) { it.toByte() }
 
-    /** Smooth S-curve contrast (strength 0..1) with an optional lift for faded looks. */
-    private fun curve(strength: Double, lift: Int = 0, gamma: Double = 1.0): ByteArray = ByteArray(256) { i ->
-        val x = Math.pow(i / 255.0, gamma)
-        val s = x * x * (3 - 2 * x)
-        clamp(((x + (s - x) * strength) * (255 - lift) + lift).toInt())
-    }
+        /** Chroma table: saturation scale (tenths around neutral 128) plus a colour-axis shift. */
+        fun chroma(tenths: Int, shift: Int): ByteArray =
+            ByteArray(256) { i -> clamp(128 + ((i - 128) * tenths) / 10 + shift) }
 
-    private fun buildLut(f: CallFilter): ByteArray? = when (f) {
-        CallFilter.PORTRAIT -> curve(.25, lift = 10, gamma = .82)
-        CallFilter.GOLDEN -> curve(.2, lift = 8, gamma = .92)
-        CallFilter.ROSE -> curve(.1, lift = 22, gamma = .9)
-        CallFilter.FILM -> curve(.45, lift = 18)
-        CallFilter.DRAMA -> curve(.9)
-        CallFilter.NOIR -> curve(.8, gamma = 1.08)
-        CallFilter.PASTEL -> curve(-.25, lift = 34, gamma = .88)
-        CallFilter.OCEAN -> curve(.3)
-        CallFilter.EMERALD -> curve(.3, lift = 6)
-        CallFilter.SUNSET -> curve(.4, gamma = 1.05)
-        CallFilter.CYBER -> curve(.7, gamma = .95)
-        CallFilter.CRISP -> curve(.5, gamma = .96)
-        CallFilter.LAVENDER -> curve(.15, lift = 16, gamma = .92)
-        CallFilter.MINT -> curve(.2, lift = 10, gamma = .94)
-        CallFilter.PEACH -> curve(.12, lift = 14, gamma = .88)
-        CallFilter.ARCTIC -> curve(.35, lift = 6, gamma = .9)
-        CallFilter.RETRO -> curve(.3, lift = 26)
-        CallFilter.MOODY -> curve(.6, lift = 4, gamma = 1.15)
-        CallFilter.CANDY -> curve(.25, lift = 8, gamma = .9)
-        CallFilter.HDR -> curve(1.0, gamma = .9)
-        CallFilter.FADE -> curve(-.2, lift = 30, gamma = .92)
-        CallFilter.COCOA -> curve(.35, lift = 10, gamma = 1.02)
-        CallFilter.RUBY -> curve(.3, lift = 8, gamma = .95)
-        CallFilter.LAGOON -> curve(.25, gamma = .94)
-        CallFilter.CHAMPAGNE -> curve(-.1, lift = 22, gamma = .96)
-        // Lifts shadows and softens contrast for a flattering "glow".
-        CallFilter.BEAUTY -> ByteArray(256) { i -> clamp((i * 0.86 + 30).toInt()) }
-        // Gamma brighten for dark rooms.
-        CallFilter.NIGHT -> ByteArray(256) { i -> clamp((Math.pow(i / 255.0, 0.62) * 255).toInt()) }
-        CallFilter.VIVID -> ByteArray(256) { i -> clamp(((i - 128) * 1.08 + 128).toInt()) }
-        else -> null
+        /** Smooth S-curve contrast (strength 0..1) with an optional lift for faded looks. */
+        fun curve(strength: Double, lift: Int = 0, gamma: Double = 1.0): ByteArray = ByteArray(256) { i ->
+            val x = Math.pow(i / 255.0, gamma)
+            val s = x * x * (3 - 2 * x)
+            clamp(((x + (s - x) * strength) * (255 - lift) + lift).toInt())
+        }
+
+        fun buildTables(f: CallFilter): Tables = when (f) {
+            // Lifts shadows hard and softens contrast for a flattering "glow", warm skin push.
+            CallFilter.BEAUTY -> Tables(
+                ByteArray(256) { i -> clamp((i * 0.78 + 44).toInt()) },
+                chroma(9, -4), chroma(10, 10)
+            )
+            CallFilter.GOLDEN -> Tables(curve(.35, lift = 10, gamma = .88), chroma(12, -26), chroma(12, 24))
+            CallFilter.VIVID -> Tables(curve(.45, gamma = .95), chroma(17, 0), chroma(17, 0))
+            CallFilter.MONO -> Tables(curve(.35), chroma(0, 0), chroma(0, 0))
+            CallFilter.NOIR -> Tables(curve(.95, gamma = 1.12), chroma(0, 0), chroma(0, 0))
+            CallFilter.SEPIA -> Tables(curve(.4, lift = 16, gamma = .95), ByteArray(256) { 104.toByte() }, ByteArray(256) { 158.toByte() })
+            CallFilter.OCEAN -> Tables(curve(.4, gamma = .96), chroma(14, 30), chroma(14, -22))
+            CallFilter.SUNSET -> Tables(curve(.55, gamma = 1.04), chroma(15, -20), chroma(15, 30))
+            CallFilter.CYBER -> Tables(curve(.85, gamma = .92), chroma(19, 20), chroma(19, 14))
+            CallFilter.PASTEL -> Tables(curve(-.35, lift = 44, gamma = .85), chroma(6, 6), chroma(6, 8))
+            // Gamma brighten for dark rooms, slight cool push so faces don't go orange.
+            CallFilter.NIGHT -> Tables(
+                ByteArray(256) { i -> clamp((Math.pow(i / 255.0, 0.52) * 255).toInt()) },
+                chroma(11, 8), chroma(11, -4)
+            )
+            CallFilter.NONE -> Tables(identity(), identity(), identity())
+        }
     }
 }
 

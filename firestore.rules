@@ -340,13 +340,57 @@ service cloud.firestore {
         || resource.data.senderId == request.auth.uid
         || staffCan('posts')
       );
-      allow create: if signedIn() && (request.resource.data.senderId == request.auth.uid || isAdmin());
+      // v6.5: only admin / staff('posts') may create link-imported embed reels.
+      // Regular users (incl. old apps, whose Post has these fields empty/false)
+      // can never set isAdminReel or any embed identity field.
+      allow create: if signedIn() && (request.resource.data.senderId == request.auth.uid || isAdmin())
+        && (isAdmin() || staffCan('posts') || (
+          request.resource.data.get('isAdminReel', false) == false
+          && request.resource.data.get('embedUrl', '') == ''
+          && request.resource.data.get('embedHtml', '') == ''
+          && request.resource.data.get('provider', '') == ''
+          && request.resource.data.get('providerVideoId', '') == ''
+        ));
       allow update: if signedIn() && (
         (resource.data.senderId == request.auth.uid
-          && request.resource.data.senderId == resource.data.senderId)
+          && request.resource.data.senderId == resource.data.senderId
+          && (isAdmin() || staffCan('posts')
+            || !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['isAdminReel', 'embedUrl', 'embedHtml', 'provider', 'providerVideoId', 'sourceUrl'])))
         || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'comments', 'reactions', 'shares', 'viewsCount', 'viewerIds', 'mediaReactions'])
       );
       allow delete: if signedIn() && (resource.data.senderId == request.auth.uid || staffCan('posts'));
+    }
+
+    // v6.5 link-import queue. The Worker (service account) is the normal writer:
+    // admin imports land as 'queued' (drip) / published, user suggestions as
+    // 'pending_review'. Client writes exist only as the old-Worker fallback, so a
+    // regular user may create ONLY their own pending_review item with limited
+    // fields; staff('posts') manage everything else.
+    match /reel_import_queue/{itemId} {
+      allow read: if staffCan('posts')
+        || (signedIn() && resource.data.get('submittedBy', '') == request.auth.uid);
+      allow create: if staffCan('posts') || (signedIn()
+        && request.resource.data.get('status', '') == 'pending_review'
+        && request.resource.data.get('submittedBy', '') == request.auth.uid
+        && request.resource.data.get('postEverywhere', false) == false
+        && request.resource.data.get('provider', '') in ['youtube', 'tiktok', 'vimeo', 'dailymotion']
+        && request.resource.data.get('providerVideoId', '') is string
+        && request.resource.data.get('providerVideoId', '').size() >= 4
+        && request.resource.data.get('providerVideoId', '').size() <= 30
+        && request.resource.data.get('sourceUrl', '') is string
+        && request.resource.data.get('sourceUrl', '').matches('https://.*')
+        && request.resource.data.get('sourceUrl', '').size() <= 600
+        && request.resource.data.get('title', '').size() <= 300
+        && request.resource.data.get('createdAt', 0) <= request.time.toMillis() + 120000
+        && request.resource.data.keys().hasOnly([
+          'id', 'provider', 'providerVideoId', 'providerName', 'sourceUrl', 'embedUrl',
+          'title', 'authorName', 'authorUrl', 'thumbnailUrl', 'category', 'tags',
+          'postEverywhere', 'status', 'publishAt', 'createdAt', 'updatedAt',
+          'publishedAt', 'importedBy', 'submittedBy', 'submittedByName',
+          'senderId', 'senderName', 'senderProfilePic'
+        ]));
+      allow update, delete: if staffCan('posts');
     }
 
     match /stories/{storyId} {

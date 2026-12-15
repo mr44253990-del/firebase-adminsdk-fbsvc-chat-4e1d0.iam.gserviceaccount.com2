@@ -97,11 +97,11 @@ object GroupCallEngine {
     private var videoSource: VideoSource? = null
     private var videoCapturer: VideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
-    private var localRenderer: SurfaceViewRenderer? = null
-    private val remoteRenderers = ConcurrentHashMap<String, MutableSet<SurfaceViewRenderer>>()
-    // Compose may create a SurfaceViewRenderer before EGL is ready. Track successful
+    private var localRenderer: VideoSink? = null
+    private val remoteRenderers = ConcurrentHashMap<String, MutableSet<VideoSink>>()
+    // Compose may create a renderer before EGL is ready. Track successful
     // init calls by renderer identity so a failed bind can be retried safely.
-    private val initializedRenderers = Collections.newSetFromMap(IdentityHashMap<SurfaceViewRenderer, Boolean>())
+    private val initializedRenderers = Collections.newSetFromMap(IdentityHashMap<VideoSink, Boolean>())
     // A remote track may arrive before the PeerSlot is published or before Compose creates its renderer.
     // Keep it briefly so the host never loses the first video track and renders a permanent black tile.
     private val pendingRemoteTracks = ConcurrentHashMap<String, VideoTrack>()
@@ -860,7 +860,7 @@ object GroupCallEngine {
         mainHandler.post { localRenderer?.let { track.addSink(it) } }
     }
 
-    fun attachLocalRenderer(renderer: SurfaceViewRenderer) {
+    fun attachLocalRenderer(renderer: VideoSink) {
         mainHandler.post {
             if (localRenderer !== renderer) {
                 localRenderer?.let { old ->
@@ -879,10 +879,10 @@ object GroupCallEngine {
             }
             runCatching {
                 if (initializedRenderers.add(renderer)) {
-                    renderer.init(eglContext, null)
-                    renderer.setEnableHardwareScaler(true)
-                    renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-                    renderer.setMirror(true)
+                    renderer.initCallRenderer(eglContext)
+                    (renderer as? SurfaceViewRenderer)?.setEnableHardwareScaler(true)
+                    renderer.setCallScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                    renderer.setCallMirror(true)
                 }
                 localVideo?.let { track ->
                     track.setEnabled(true)
@@ -911,7 +911,7 @@ object GroupCallEngine {
         }
     }
 
-    fun attachRemoteRenderer(uid: String, renderer: SurfaceViewRenderer) {
+    fun attachRemoteRenderer(uid: String, renderer: VideoSink) {
         mainHandler.post {
             val renderers = remoteRenderers.getOrPut(uid) { ConcurrentHashMap.newKeySet() }
             renderers.add(renderer)
@@ -924,10 +924,10 @@ object GroupCallEngine {
             }
             runCatching {
                 if (initializedRenderers.add(renderer)) {
-                    renderer.init(eglContext, null)
-                    renderer.setEnableHardwareScaler(true)
-                    renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-                    renderer.setMirror(false)
+                    renderer.initCallRenderer(eglContext)
+                    (renderer as? SurfaceViewRenderer)?.setEnableHardwareScaler(true)
+                    renderer.setCallScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                    renderer.setCallMirror(false)
                 }
                 val track = peers[uid]?.remoteVideo ?: pendingRemoteTracks.remove(uid)
                 track?.let { videoTrack ->
@@ -945,16 +945,16 @@ object GroupCallEngine {
         }
     }
 
-    fun detachLocalRenderer(renderer: SurfaceViewRenderer) {
+    fun detachLocalRenderer(renderer: VideoSink) {
         mainHandler.post {
             runCatching { localVideo?.removeSink(renderer) }
             if (localRenderer === renderer) localRenderer = null
             initializedRenderers.remove(renderer)
-            runCatching { renderer.release() }
+            runCatching { renderer.releaseCallRenderer() }
         }
     }
 
-    fun detachRemoteRenderer(uid: String, renderer: SurfaceViewRenderer) {
+    fun detachRemoteRenderer(uid: String, renderer: VideoSink) {
         mainHandler.post {
             runCatching { peers[uid]?.remoteVideo?.removeSink(renderer) }
             remoteRenderers[uid]?.let { renderers ->
@@ -962,7 +962,7 @@ object GroupCallEngine {
                 if (renderers.isEmpty()) remoteRenderers.remove(uid, renderers)
             }
             initializedRenderers.remove(renderer)
-            runCatching { renderer.release() }
+            runCatching { renderer.releaseCallRenderer() }
         }
     }
 
@@ -1029,8 +1029,8 @@ object GroupCallEngine {
             runCatching { slot.peer.close(); slot.peer.dispose() }
         }
         runCatching { localVideo?.let { track -> localRenderer?.let(track::removeSink) } }
-        remoteRenderers.values.flatten().forEach { renderer -> runCatching { renderer.release() } }
-        localRenderer?.let { renderer -> runCatching { renderer.release() } }
+        remoteRenderers.values.flatten().forEach { renderer -> runCatching { renderer.releaseCallRenderer() } }
+        localRenderer?.let { renderer -> runCatching { renderer.releaseCallRenderer() } }
         initializedRenderers.clear()
         peers.clear(); remoteRenderers.clear(); pendingRemoteTracks.clear(); localRenderer = null
         runCatching { videoCapturer?.stopCapture() }; videoCapturer?.dispose(); videoCapturer = null

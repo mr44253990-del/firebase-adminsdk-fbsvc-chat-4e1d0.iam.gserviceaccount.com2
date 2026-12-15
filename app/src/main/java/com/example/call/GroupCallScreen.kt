@@ -51,7 +51,6 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import androidx.core.content.ContextCompat
 import com.example.data.Group
-import org.webrtc.SurfaceViewRenderer
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -237,7 +236,9 @@ fun GroupCallScreen(
         }
     }
 
-    val inPip by CallPipState.inPip.collectAsState()
+    // Only this screen's host activity really being in PiP counts (see CallPip.kt): a
+    // stale global flag from another activity must not replace the call with PiP content.
+    val inPip = rememberHostInPip()
     // The call ended while minimized: close the PiP window instead of leaving a frozen frame.
     var groupWasLive by remember { mutableStateOf(false) }
     LaunchedEffect(state.status, inPip) {
@@ -552,7 +553,7 @@ fun GroupCallScreen(
                         ) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
-                                factory = { viewContext -> SurfaceViewRenderer(viewContext) },
+                                factory = { viewContext -> TextureVideoRenderer(viewContext) },
                                 update = { renderer -> GroupCallEngine.attachLocalRenderer(renderer) },
                                 onRelease = { GroupCallEngine.detachLocalRenderer(it) }
                             )
@@ -573,7 +574,7 @@ fun GroupCallScreen(
                         ) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
-                                factory = { viewContext -> SurfaceViewRenderer(viewContext) },
+                                factory = { viewContext -> TextureVideoRenderer(viewContext) },
                                 update = { renderer -> GroupCallEngine.attachRemoteRenderer(participant.uid, renderer) },
                                 onRelease = { GroupCallEngine.detachRemoteRenderer(participant.uid, it) }
                             )
@@ -596,7 +597,7 @@ fun GroupCallScreen(
                         ) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
-                                factory = { viewContext -> SurfaceViewRenderer(viewContext) },
+                                factory = { viewContext -> TextureVideoRenderer(viewContext) },
                                 update = { renderer -> GroupCallEngine.attachLocalRenderer(renderer) },
                                 onRelease = { GroupCallEngine.detachLocalRenderer(it) }
                             )
@@ -618,7 +619,7 @@ fun GroupCallScreen(
                         ) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
-                                factory = { viewContext -> SurfaceViewRenderer(viewContext) },
+                                factory = { viewContext -> TextureVideoRenderer(viewContext) },
                                 update = { renderer -> GroupCallEngine.attachRemoteRenderer(focused.uid, renderer) },
                                 onRelease = { GroupCallEngine.detachRemoteRenderer(focused.uid, it) }
                             )
@@ -642,7 +643,7 @@ fun GroupCallScreen(
                     ) {
                         AndroidView(
                             modifier = Modifier.fillMaxSize(),
-                            factory = { viewContext -> SurfaceViewRenderer(viewContext) },
+                            factory = { viewContext -> TextureVideoRenderer(viewContext) },
                             update = { renderer -> GroupCallEngine.attachLocalRenderer(renderer) },
                             onRelease = { GroupCallEngine.detachLocalRenderer(it) }
                         )
@@ -663,7 +664,7 @@ fun GroupCallScreen(
                         ) {
                             AndroidView(
                                 modifier = Modifier.fillMaxSize(),
-                                factory = { viewContext -> SurfaceViewRenderer(viewContext) },
+                                factory = { viewContext -> TextureVideoRenderer(viewContext) },
                                 update = { renderer -> GroupCallEngine.attachRemoteRenderer(participant.uid, renderer) },
                                 onRelease = { GroupCallEngine.detachRemoteRenderer(participant.uid, it) }
                             )

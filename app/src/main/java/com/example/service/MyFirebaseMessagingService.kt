@@ -245,6 +245,24 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             .onFailure { Log.w("FCM_SERVICE", "Presence write not confirmed in time: ${it.message}") }
     }
 
+    /**
+     * Caller identity on the lock screen follows the same privacy rule as messages:
+     * hidden when app lock is on or Privacy → hide notification content is on (default).
+     * The full-screen intent still fires either way; only what the notification itself
+     * reveals (name, photo, group) changes.
+     */
+    private fun hideCallContent(): Boolean =
+        AppLockManager.isEnabled(this) || PrivacyPreferences.load(this).hideNotificationContent
+
+    private fun genericCallPublicVersion(channelId: String, text: String) =
+        NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setContentTitle("Convo Chat")
+            .setContentText(text)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .build()
+
     private fun sendIncomingCallNotification(callId: String, callerId: String, callerName: String, callerImage: String, videoCall: Boolean) {
         if (callId.isBlank()) return
         fun callIntent(action: String, requestCode: Int) = PendingIntent.getActivity(
@@ -261,9 +279,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val fullScreen = callIntent("com.ebchat.SHOW_CALL", (callId + "screen").hashCode())
         // Caller picture: cached photo first (works offline and is instant), then a fresh
         // download, and finally a coloured initials badge — so a call never shows without a face.
-        val avatar = (runCatching { NotificationAvatarCache.load(this, callerId, callerImage) }.getOrNull() ?: loadBitmap(callerImage))?.let { circleBitmap(it) }
+        val hideContent = hideCallContent()
+        val avatar = if (hideContent) null else (runCatching { NotificationAvatarCache.load(this, callerId, callerImage) }.getOrNull() ?: loadBitmap(callerImage))?.let { circleBitmap(it) }
             ?: ConvoNotificationArt.initialsAvatar(callerName, callerId)
-        val personBuilder = Person.Builder().setName(callerName).setImportant(true)
+        val personBuilder = Person.Builder().setName(if (hideContent) "Convo Chat" else callerName).setImportant(true)
         if (avatar != null) personBuilder.setIcon(IconCompat.createWithBitmap(avatar))
         val person = personBuilder.build()
         // v3 is intentionally silent at channel level. CallRingtoneController owns
@@ -275,25 +294,26 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 description = "Full-screen incoming Convo Chat calls"
                 setSound(null, null)
                 enableVibration(false)
-                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                lockscreenVisibility = if (hideContent) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC
                 setShowBadge(true)
             })
         }
         val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.sym_call_incoming)
-            .setContentTitle(callerName)
+            .setContentTitle(if (hideContent) "Convo Chat" else callerName)
             .setContentText(if (videoCall) "📹 Incoming video call" else "📞 Incoming audio call")
             .setSubText("Convo Chat")
             .setLargeIcon(avatar)
             .setColor(ConvoNotificationArt.accentFor(callerId)).setColorized(true)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(if (hideContent) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setSilent(true)
             .setDefaults(NotificationCompat.DEFAULT_LIGHTS)
             .setOngoing(true).setAutoCancel(false).setOnlyAlertOnce(false).setShowWhen(true).setTimeoutAfter(45_000)
             .setStyle(NotificationCompat.CallStyle.forIncomingCall(person, decline, answer))
             .setContentIntent(fullScreen)
+        if (hideContent) builder.setPublicVersion(genericCallPublicVersion(channelId, if (videoCall) "Incoming video call" else "Incoming audio call"))
         if (Build.VERSION.SDK_INT >= 34 && !manager.canUseFullScreenIntent()) {
             Log.w("FCM_SERVICE", "Full-screen intent access is disabled; Android will show the call notification fallback")
         }
@@ -388,7 +408,8 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val answer = callIntent("com.ebchat.JOIN_GROUP_CALL", (roomId + "join").hashCode())
         val decline = callIntent("com.ebchat.DECLINE_GROUP_CALL", (roomId + "decline").hashCode())
         val fullScreen = callIntent("com.ebchat.SHOW_GROUP_CALL", (roomId + "screen").hashCode())
-        val person = Person.Builder().setName(callerName).setImportant(true).build()
+        val hideContent = hideCallContent()
+        val person = Person.Builder().setName(if (hideContent) "Convo Chat" else callerName).setImportant(true).build()
         val channelId = "convo_calls_v4"
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -396,7 +417,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                 description = "Full-screen incoming Convo Chat calls"
                 setSound(null, null)
                 enableVibration(false)
-                lockscreenVisibility = NotificationCompat.VISIBILITY_PUBLIC
+                lockscreenVisibility = if (hideContent) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC
                 setShowBadge(true)
             })
         }
@@ -405,9 +426,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(android.R.drawable.sym_call_incoming)
             .setContentTitle(if (videoCall) "Incoming group video call" else "Incoming group audio call")
-            .setContentText("$callerName invited you to $groupName")
+            .setContentText(if (hideContent) "Unlock Convo Chat to see who is calling" else "$callerName invited you to $groupName")
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(if (hideContent) NotificationCompat.VISIBILITY_PRIVATE else NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setSilent(true)
             .setOngoing(true)
@@ -415,6 +436,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             .setTimeoutAfter(30_000)
             .setStyle(NotificationCompat.CallStyle.forIncomingCall(person, decline, answer))
             .setContentIntent(fullScreen)
+        if (hideContent) builder.setPublicVersion(genericCallPublicVersion(channelId, if (videoCall) "Incoming group video call" else "Incoming group audio call"))
         // The OS still enforces USE_FULL_SCREEN_INTENT on Android 14+; setting the
         // intent unconditionally lets permitted devices launch it from the lock screen,
         // while non-permitted devices retain the public CallStyle notification fallback.

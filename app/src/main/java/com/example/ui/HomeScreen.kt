@@ -108,6 +108,9 @@ import com.example.data.FriendRequest
 import com.example.data.Group
 import com.example.data.MessageRequest
 import com.example.data.Post
+import com.example.data.ReelLinks
+import com.example.data.embedPlaybackUrl
+import com.example.data.isEmbedReel
 import com.example.data.PostComment
 import com.example.video.SharedCachedVideo
 import com.example.video.VideoPlayerManager
@@ -237,6 +240,8 @@ fun HomeScreen(
         ).flatMap { group -> group.sortedBy { it.timestamp } }
     }
     val posts by viewModel.postsState.collectAsState()
+    val postsLoading by viewModel.postsLoading.collectAsState()
+    val usersLoading by viewModel.usersLoading.collectAsState()
     val hasMorePosts by viewModel.hasMorePosts.collectAsState()
     val loadingMorePosts by viewModel.loadingMorePosts.collectAsState()
     val webhookUrl by viewModel.webhookUrl.collectAsState()
@@ -262,6 +267,31 @@ fun HomeScreen(
     val sentFriendRequests by viewModel.sentFriendRequestIds.collectAsState()
     val messageRequests by viewModel.messageRequests.collectAsState()
     val currentTheme by viewModel.themeState.collectAsState()
+    // v6.5 drawer dark-mode toggle spans both theme layers: the "new" design forces
+    // dark liquid glass regardless of the user's theme, so switching off stores the
+    // previous design choice + theme, drops to classic + a light glass theme, and
+    // switching back on restores exactly what the user had.
+    val designChoice by DesignStyle.choice.collectAsState()
+    val designDefault by DesignStyle.adminDefault.collectAsState()
+    val systemDark = isSystemInDarkTheme()
+    val drawerDarkMode = drawerDarkModeActive(DesignStyle.isNew(designChoice, designDefault), currentTheme, systemDark)
+    val onDrawerDarkModeChange: (Boolean) -> Unit = { wantDark ->
+        val prefs = context.getSharedPreferences("convo_drawer_theme", Context.MODE_PRIVATE)
+        if (!wantDark) {
+            prefs.edit()
+                .putString("prev_design_choice", designChoice)
+                .putString("prev_theme", currentTheme)
+                .apply()
+            DesignStyle.set(context, "classic")
+            viewModel.updateTheme("milk liquid glass")
+        } else if (prefs.contains("prev_design_choice")) {
+            DesignStyle.set(context, prefs.getString("prev_design_choice", "").orEmpty())
+            prefs.getString("prev_theme", null)?.let { viewModel.updateTheme(it) }
+            prefs.edit().remove("prev_design_choice").remove("prev_theme").apply()
+        } else {
+            DesignStyle.set(context, "new")
+        }
+    }
     val notificationSounds by viewModel.notificationSoundsEnabled.collectAsState()
     val typingSounds by viewModel.typingSoundsEnabled.collectAsState()
     val mutedUsers by viewModel.mutedUserIds.collectAsState()
@@ -475,142 +505,16 @@ fun HomeScreen(
                                 Icon(Icons.Outlined.Notifications, contentDescription = "Notifications")
                             }
                         }
-                        Box {
-                            IconButton(onClick = { showAccountMenu = true }, modifier = Modifier.coachTarget("account_menu")) {
-                                AsyncImage(
-                                    model = currentUser?.profileImageUrl?.ifBlank { null },
-                                    contentDescription = "Account",
-                                    error = painterResource(R.drawable.img_app_logo),
-                                    modifier = Modifier.size(36.dp).clip(CircleShape)
-                                        .border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = .65f), CircleShape)
-                                )
-                            }
-                            // v4.8.0 Profile Menu — Android only, not Web: opaque + isolated scroll + safe area
-                            DropdownMenu(
-                                expanded = showAccountMenu,
-                                onDismissRequest = { showAccountMenu = false },
-                                modifier = Modifier
-                                    .width(260.dp)
-                                    .shadow(16.dp, RoundedCornerShape(18.dp))
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(MaterialTheme.colorScheme.surface),
-                                containerColor = MaterialTheme.colorScheme.surface,
-                                shadowElevation = 16.dp,
-                                tonalElevation = 8.dp
-                            ) {
-                                Column(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(max = 680.dp)
-                                        .fillMaxHeight(0.85f)
-                                        .verticalScroll(rememberScrollState())
-                                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                                        .windowInsetsPadding(WindowInsets.navigationBars)
-                                        .padding(bottom = 24.dp),
-                                    verticalArrangement = Arrangement.spacedBy(7.dp)
-                                ) {
-                                    // ── Premium banner ──
-                                    Box(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(18.dp))
-                                            .background(Brush.linearGradient(listOf(Color(0xFF241B2E), Color(0xFF3A2B14))))
-                                            .border(1.4.dp, Brush.linearGradient(listOf(Color(0xFFFFD766), Color(0xFFFFB300))), RoundedCornerShape(18.dp))
-                                    ) {
-                                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            Box(
-                                                Modifier.size(52.dp).clip(CircleShape)
-                                                    .background(Brush.linearGradient(listOf(Color(0xFFFFD766), Color(0xFFF59E0B)))),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(Icons.Default.WorkspacePremium, null, tint = Color(0xFF3A2B00), modifier = Modifier.size(30.dp))
-                                            }
-                                            Spacer(Modifier.width(12.dp))
-                                            Column(Modifier.weight(1f)) {
-                                                Text("Convo Chat Premium", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
-                                                Text(
-                                                    if (appLanguage == "bn") "আরও ফিচার আনলক করুন" else "Unlock more features",
-                                                    color = Color(0xFFB7A6E8), fontSize = 11.5.sp, fontWeight = FontWeight.Medium
-                                                )
-                                                Spacer(Modifier.height(9.dp))
-                                                Row(
-                                                    Modifier
-                                                        .clip(RoundedCornerShape(50))
-                                                        .background(Brush.linearGradient(listOf(Color(0xFFFFD766), Color(0xFFFFB300))))
-                                                        .clickable { showAccountMenu = false; onPremium() }
-                                                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Text(
-                                                        if (appLanguage == "bn") "প্রিমিয়াম নিন" else "Go Premium",
-                                                        color = Color(0xFF3A2B00), fontWeight = FontWeight.ExtraBold, fontSize = 12.5.sp
-                                                    )
-                                                    Icon(Icons.Default.KeyboardArrowRight, null, tint = Color(0xFF3A2B00), modifier = Modifier.size(15.dp))
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // ── Menu rows ──
-                                    AccountMenuRow(Icons.Outlined.Search, listOf(Color(0xFF2E7DFF), Color(0xFF1E5FE0)), tr("Search people and media"), chevron = false) {
-                                        showAccountMenu = false; showGlobalSearch = true
-                                    }
-                                    AccountMenuRow(Icons.Outlined.ChatBubbleOutline, listOf(Color(0xFF5B5BE8), Color(0xFF3D3DD1)), tr("Messages")) {
-                                        showAccountMenu = false; viewModel.setCurrentTab(1)
-                                    }
-                                    AccountMenuRow(Icons.Outlined.Groups, listOf(Color(0xFF7C4DFF), Color(0xFF5E35B1)), tr("Groups")) {
-                                        showAccountMenu = false; viewModel.setCurrentTab(2)
-                                    }
-                                    if (currentUser != null) {
-                                        AccountMenuRow(Icons.Outlined.AccountCircle, listOf(Color(0xFF6A5AE0), Color(0xFF4C3BCF)), tr("My profile")) {
-                                            showAccountMenu = false; currentUser?.let { onProfileSelected(it) }
-                                        }
-                                    }
-                                    AccountMenuRow(Icons.Outlined.Settings, listOf(Color(0xFF4F46E5), Color(0xFF3730A3)), tr("Profile & settings")) {
-                                        showAccountMenu = false; viewModel.setCurrentTab(4)
-                                    }
-                                    AccountMenuRow(Icons.Outlined.Explore, listOf(Color(0xFF1E88E5), Color(0xFF1565C0)), tr("Discover people")) {
-                                        showAccountMenu = false; viewModel.setCurrentTab(5)
-                                    }
-                                    AccountMenuRow(Icons.Outlined.Shield, listOf(Color(0xFF6C5CE7), Color(0xFF14A3B8)), "Permission manager") {
-                                        showAccountMenu = false; AppNav.open("permissions")
-                                    }
-                                    AccountMenuRow(Icons.Outlined.TravelExplore, listOf(Color(0xFF19C37D), Color(0xFF14A3B8)), "Smart Hub  •  search everything") {
-                                        showAccountMenu = false; AppNav.open("smart_hub")
-                                    }
-                                    AccountMenuRow(Icons.Outlined.AutoAwesome, listOf(Color(0xFF8B7BFF), Color(0xFF36D8E6)), "AI Studio  •  rewrite, translate, captions…") {
-                                        showAccountMenu = false; AppNav.open("ai_studio")
-                                    }
-                                    AccountMenuRow(Icons.Outlined.NewReleases, listOf(Color(0xFFFF6FB5), Color(0xFF8B7BFF)), "What's new in this update") {
-                                        showAccountMenu = false; AppNav.open("whats_new")
-                                    }
-                                    if (isAdmin) {
-                                        AccountMenuRow(Icons.Outlined.Analytics, listOf(Color(0xFF14B8A6), Color(0xFF0E9384)), "Admin analytics dashboard", chevron = false) {
-                                            showAccountMenu = false; viewModel.setCurrentTab(7)
-                                        }
-                                        AccountMenuRow(Icons.Outlined.AdminPanelSettings, listOf(Color(0xFF0EA5A4), Color(0xFF0B8078)), "Admin control center") {
-                                            showAccountMenu = false; viewModel.setCurrentTab(3)
-                                        }
-                                    }
-                                    AccountMenuRow(Icons.Outlined.Logout, listOf(Color(0xFFE11D48), Color(0xFF9F1239)), tr("Sign out"), danger = true) {
-                                        showAccountMenu = false; viewModel.logout { onSignOut() }
-                                    }
-
-                                    // ── Footer ──
-                                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
-                                        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
-                                        Text("💙", fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp))
-                                        HorizontalDivider(Modifier.weight(1f), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
-                                    }
-                                    Column(Modifier.fillMaxWidth().padding(bottom = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(
-                                            "Convo Chat v" + com.example.BuildConfig.VERSION_NAME,
-                                            fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface
-                                        )
-                                        Text("Made with ❤️ by Rakib", fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
-                                }
-                            }
+                        // v6.5: avatar opens the right-side profile slide drawer
+                        // (ProfileDrawer.kt), rendered as an overlay after the Scaffold.
+                        IconButton(onClick = { showAccountMenu = true }, modifier = Modifier.coachTarget("account_menu")) {
+                            AsyncImage(
+                                model = currentUser?.profileImageUrl?.ifBlank { null },
+                                contentDescription = "Account",
+                                error = painterResource(R.drawable.img_app_logo),
+                                modifier = Modifier.size(36.dp).clip(CircleShape)
+                                    .border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = .65f), CircleShape)
+                            )
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
@@ -905,6 +809,9 @@ fun HomeScreen(
                                 }
                             )
                         }
+                        item(key = "announcement") {
+                            AnnouncementBanner(Modifier.fillMaxWidth().padding(horizontal = 16.dp))
+                        }
                         item(key = "polls") {
                             ActivePollsSection(
                                 userName = currentUser?.name.orEmpty(),
@@ -990,7 +897,9 @@ fun HomeScreen(
                                 )
                             }
                         }
-                        if (visibleFeedPosts.isEmpty()) {
+                        if (posts.isEmpty() && postsLoading) {
+                            items(4, key = { "feed_skeleton_$it" }) { FeedSkeletonCard() }
+                        } else if (visibleFeedPosts.isEmpty()) {
                             item(key = "empty") {
                                 Column(
                                     modifier = Modifier.fillParentMaxHeight(.62f).fillMaxWidth(),
@@ -1115,7 +1024,12 @@ fun HomeScreen(
                             }
                         }
 
-                        if (displayedChatUsers.isEmpty()) {
+                        if (displayedChatUsers.isEmpty() && users.isEmpty() && usersLoading) {
+                            Column(
+                                Modifier.weight(1f).fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) { repeat(6) { ChatSkeletonRow() } }
+                        } else if (displayedChatUsers.isEmpty()) {
                             // v6.2: friendly, filter-aware empty state instead of bare text.
                             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = 32.dp)) {
@@ -3445,6 +3359,40 @@ fun HomeScreen(
         )
     }
 
+
+    // v6.5 profile slide drawer overlay (covers top/bottom bars).
+    ProfileDrawerHost(
+        visible = showAccountMenu,
+        onDismiss = { showAccountMenu = false },
+        user = currentUser,
+        isAdmin = isAdmin,
+        isStaff = isStaff,
+        notificationBadge = activityNotifications.count { !it.isRead } + friendRequests.size + messageRequests.size,
+        unreadMessages = unreadCounts.values.sum(),
+        darkMode = drawerDarkMode,
+        onDarkModeChange = onDrawerDarkModeChange,
+        onSearch = { showGlobalSearch = true },
+        onNotifications = {
+            showActivityCenter = true
+            viewModel.dismissInAppNotification()
+            viewModel.markAllActivityRead()
+        },
+        onAvatar = { currentUser?.let { onProfileSelected(it) } },
+        onPremium = onPremium,
+        onMessages = { viewModel.setCurrentTab(1) },
+        onGroups = { viewModel.setCurrentTab(2) },
+        onMyProfile = { currentUser?.let { onProfileSelected(it) } },
+        onProfileSettings = { viewModel.setCurrentTab(4) },
+        onDiscover = { viewModel.setCurrentTab(5) },
+        onPermissions = { AppNav.open("permissions") },
+        onSmartHub = { AppNav.open("smart_hub") },
+        onAiStudio = { AppNav.open("ai_studio") },
+        onWhatsNew = { AppNav.open("whats_new") },
+        onAdminAnalytics = { viewModel.setCurrentTab(7) },
+        onAdminCenter = { viewModel.setCurrentTab(3) },
+        onSignOut = { viewModel.logout { onSignOut() } }
+    )
+
 }
 
 @Composable
@@ -3964,22 +3912,33 @@ fun ReelsFeedScreen(
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
-    val reels = remember(posts) {
-        posts.filter { (it.videoUrl.isNotBlank() || it.thumbnailUrl.isNotBlank()) && (it.isReel || it.r2ObjectKeys.isNotEmpty()) && !it.isAdminReel }
-            .sortedWith(compareByDescending<Post> { it.timestamp }.thenBy { it.id })
+    var hiddenReelIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showSubmitLink by remember { mutableStateOf(false) }
+    val reels = remember(posts, hiddenReelIds) {
+        // Native + link-imported embed reels (v6.5). Imported reels live here even
+        // when postEverywhere=false; the home feed applies that filter separately.
+        posts.filter {
+            (it.videoUrl.isNotBlank() || it.isEmbedReel || it.thumbnailUrl.isNotBlank()) &&
+                (it.isReel || it.r2ObjectKeys.isNotEmpty()) && it.id !in hiddenReelIds
+        }.sortedWith(compareByDescending<Post> { it.timestamp }.thenBy { it.id })
+    }
+    if (showSubmitLink) {
+        SubmitReelLinkDialog(viewModel = viewModel, onDismiss = { showSubmitLink = false })
     }
     if (reels.isEmpty()) {
         Column(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.statusBars).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White) }
                 Text(tr("Reels"), color = Color.White, fontWeight = FontWeight.Black, fontSize = 27.sp, modifier = Modifier.weight(1f))
+                IconButton(onClick = { showSubmitLink = true }) { Icon(Icons.Outlined.Link, "Submit a YouTube/TikTok link", tint = Color.White) }
                 IconButton(onClick = onCreateReel) { Icon(Icons.Default.Add, "Create reel", tint = Color.White) }
             }
             Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                 Icon(Icons.Outlined.VideoLibrary, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.height(12.dp)); Text(tr("No reels yet"), color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text("Create a reel or switch feed.", color = Color.White.copy(.65f), textAlign = TextAlign.Center)
+                Text("Create a reel, or submit a YouTube/TikTok link for approval.", color = Color.White.copy(.65f), textAlign = TextAlign.Center)
                 Spacer(Modifier.height(12.dp)); Button(onClick = onCreateReel) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text(tr("Create Reel")) }
+                Spacer(Modifier.height(8.dp)); OutlinedButton(onClick = { showSubmitLink = true }) { Icon(Icons.Outlined.Link, null); Spacer(Modifier.width(6.dp)); Text("Submit link • লিংক পাঠান") }
             }
         }
         return
@@ -3991,22 +3950,37 @@ fun ReelsFeedScreen(
     val pager = rememberPagerState(initialPage = startPage, pageCount = { Int.MAX_VALUE })
     LaunchedEffect(reels, pager) {
         snapshotFlow { pager.currentPage }.collect { page ->
-            VideoPlayerManager.preload(context, (1..3).map { offset -> reels[(page + offset) % reels.size].videoUrl })
+            // Embed reels have no file to preload; only native videos, next two pages.
+            VideoPlayerManager.preload(context, (1..2).map { offset -> reels[(page + offset) % reels.size].videoUrl }.filter { it.isNotBlank() })
         }
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        VerticalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 2) { page ->
+        VerticalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
             val source = reels[page % reels.size]
             ImmersiveVideoPage(
                 post = source, owner = users.find { it.uid == source.senderId },
                 isActive = pager.currentPage == page, viewModel = viewModel, pageKey = page,
-                onProfileSelected = { user -> VideoPlayerManager.pause(); onProfileSelected(user) }
+                onProfileSelected = { user -> VideoPlayerManager.pause(); onProfileSelected(user) },
+                onNotInterested = { hiddenReelIds = hiddenReelIds + source.id }
             )
         }
         IconButton(
             onClick = onClose,
             modifier = Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.statusBars).padding(10.dp).background(Color.Black.copy(.28f), CircleShape)
         ) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White) }
+        Row(
+            Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars).padding(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            IconButton(
+                onClick = { showSubmitLink = true },
+                modifier = Modifier.background(Color.Black.copy(.28f), CircleShape)
+            ) { Icon(Icons.Outlined.Link, "Submit a YouTube/TikTok link", tint = Color.White) }
+            IconButton(
+                onClick = onCreateReel,
+                modifier = Modifier.background(Color.Black.copy(.28f), CircleShape)
+            ) { Icon(Icons.Default.Add, "Create reel", tint = Color.White) }
+        }
     }
 }
 
@@ -4061,9 +4035,17 @@ private fun ImmersiveVideoPage(
     isActive: Boolean,
     viewModel: ChatViewModel,
     onProfileSelected: (User) -> Unit,
-    pageKey: Int = 0
+    pageKey: Int = 0,
+    onNotInterested: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val isEmbed = post.videoUrl.isBlank() && post.isEmbedReel
+    // Embeds autoplay muted (browser policy); tap toggles sound.
+    var embedMuted by remember(post.id) { mutableStateOf(true) }
+    var showOverflow by remember(post.id) { mutableStateOf(false) }
+    val savedPostIds by viewModel.savedPostIds.collectAsState()
+    val isSaved = post.id in savedPostIds
     var isPaused by remember(post.id) { mutableStateOf(false) }
     var comment by remember(post.id) { mutableStateOf("") }
     var replyingToComment by remember(post.id) { mutableStateOf<PostComment?>(null) }
@@ -4091,12 +4073,29 @@ private fun ImmersiveVideoPage(
                 thumbnailUrl = post.thumbnailUrl.ifBlank { post.imageUrl }, active = isActive,
                 playWhenReady = isActive && !isPaused, sound = true, modifier = Modifier.fillMaxSize()
             )
-            else -> AsyncImage(
-                model = post.thumbnailUrl.ifBlank { post.imageUrl },
-                contentDescription = post.title,
-                contentScale = ContentScale.Crop,
+            isEmbed && isActive -> ReelEmbedWebView(
+                // Only the active page ever loads a WebView; neighbours stay on the
+                // thumbnail placeholder and the WebView is destroyed on leave.
+                embedUrl = post.embedPlaybackUrl(muted = embedMuted),
                 modifier = Modifier.fillMaxSize()
             )
+            else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                AsyncImage(
+                    model = post.thumbnailUrl.ifBlank { post.imageUrl }.ifBlank { null },
+                    contentDescription = post.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (isEmbed) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(54.dp))
+                        Text(
+                            post.providerName.ifBlank { ReelLinks.label(post.provider) },
+                            color = Color.White, fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
         }
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent, Color.Black.copy(alpha = .78f)))))
         Box(Modifier.fillMaxSize().pointerInput(post.id) {
@@ -4117,7 +4116,7 @@ private fun ImmersiveVideoPage(
             )
         })
         AnimatedVisibility(
-            visible = isPaused,
+            visible = isPaused && !isEmbed,
             modifier = Modifier.align(Alignment.Center)
         ) {
             IconButton(
@@ -4125,8 +4124,30 @@ private fun ImmersiveVideoPage(
                 modifier = Modifier.size(68.dp).background(Color.Black.copy(alpha = .48f), CircleShape)
             ) { Icon(Icons.Default.PlayArrow, "Resume video", tint = Color.White, modifier = Modifier.size(38.dp)) }
         }
+        if (isEmbed && isActive) {
+            // Muted-autoplay affordance: tap anywhere centre / this chip for sound.
+            Surface(
+                onClick = { embedMuted = !embedMuted },
+                shape = CircleShape, color = Color.Black.copy(alpha = .45f),
+                modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 10.dp)
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        if (embedMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp,
+                        if (embedMuted) "Unmute" else "Mute", tint = Color.White, modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (embedMuted) "Tap for sound • শব্দের জন্য ট্যাপ" else "Sound on", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
         Box(
-            Modifier.fillMaxWidth().height(52.dp).align(Alignment.Center).clickable { isPaused = !isPaused }
+            Modifier.fillMaxWidth().height(52.dp).align(Alignment.Center).clickable {
+                if (isEmbed) embedMuted = !embedMuted else isPaused = !isPaused
+            }
         )
 
         Column(
@@ -4148,13 +4169,77 @@ private fun ImmersiveVideoPage(
                     }
                 }
             }
-            ReelSideAction(if (reacted) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder, displayedReactionCount.toString(), if (reacted) Color(0xFFFF3F69) else Color.White) {
+            ReelSideAction(
+                if (reacted) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
+                displayedReactionCount.toString(),
+                if (reacted) Color(0xFFFF3F69) else Color.White,
+                popTrigger = reacted
+            ) {
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
                 optimisticReaction = !reacted; viewModel.reactToPost(post.id, "❤️")
             }
             ReelSideAction(Icons.Outlined.ChatBubbleOutline, post.comments.size.toString()) { showComments = true }
+            ReelSideAction(
+                if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder,
+                if (isSaved) "Saved" else "Save",
+                if (isSaved) Color(0xFFFFC24B) else Color.White,
+                popTrigger = isSaved
+            ) {
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                viewModel.toggleSavedPost(post.id)
+                Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
+            }
             ReelSideAction(Icons.Default.Share, "Share") {
-                val shareText = listOf(post.title, post.text, post.videoUrl).filter { it.isNotBlank() }.joinToString("\n")
+                val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                val shareText = listOf(
+                    post.title.ifBlank { post.text },
+                    post.sourceUrl.ifBlank { post.videoUrl },
+                    deepLink
+                ).filter { it.isNotBlank() }.distinct().joinToString("\n")
                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
+            }
+            Box {
+                ReelSideAction(Icons.Default.MoreVert, "More") { showOverflow = true }
+                DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
+                    if (post.sourceUrl.isNotBlank()) {
+                        DropdownMenuItem(
+                            text = { Text("Open original • মূল ভিডিও") },
+                            leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
+                            onClick = {
+                                showOverflow = false
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl)))
+                                }
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Copy link") },
+                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
+                        onClick = {
+                            showOverflow = false
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val link = post.sourceUrl.ifBlank { "https://convo-chat-companion.mr4425390.workers.dev/post/${post.id}" }
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Convo reel link", link))
+                            Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Not interested") },
+                        leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
+                        onClick = { showOverflow = false; onNotInterested() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Report") },
+                        leadingIcon = { Icon(Icons.Default.Flag, null) },
+                        onClick = {
+                            showOverflow = false
+                            viewModel.submitUserReport(post.senderId, "reel_report", "Reel ${post.id}: ${post.title.take(120)}") { _, message ->
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    )
+                }
             }
         }
 
@@ -4165,7 +4250,24 @@ private fun ImmersiveVideoPage(
                 Text(post.senderName, color = Color.White, fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.titleMedium)
                 if (post.feeling.isNotBlank()) Text("  • ${post.feeling}", color = Color.White.copy(alpha = .72f))
             }
-            if (post.title.isNotBlank()) Text(post.title, color = Color.White, fontWeight = FontWeight.Bold)
+            if (post.isAdminReel || post.provider.isNotBlank()) {
+                // Attribution for imported reels: provider + original creator.
+                val attribution = listOf(
+                    post.providerName.ifBlank { ReelLinks.label(post.provider) },
+                    post.authorName
+                ).filter { it.isNotBlank() }.joinToString(" • ")
+                if (attribution.isNotBlank()) {
+                    Surface(shape = RoundedCornerShape(99.dp), color = Color.White.copy(alpha = .16f), modifier = Modifier.padding(vertical = 3.dp)) {
+                        Text(
+                            "▶ $attribution",
+                            color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+            if (post.title.isNotBlank() && post.title != post.text) Text(post.title, color = Color.White, fontWeight = FontWeight.Bold)
             if (post.text.isNotBlank()) Text(
                 post.text, color = Color.White.copy(alpha = .88f), maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -4187,8 +4289,20 @@ private fun ImmersiveVideoPage(
         ) {
             Column(Modifier.fillMaxWidth().heightIn(min = 360.dp, max = 560.dp).padding(horizontal = 16.dp).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(tr("Comments"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold, modifier = Modifier.weight(1f))
-                    Text(post.comments.size.toString(), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                    Text(tr("Comments"), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold)
+                    Spacer(Modifier.width(8.dp))
+                    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer) {
+                        Text(
+                            post.comments.size.toString(),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer, fontWeight = FontWeight.Black,
+                            fontSize = 12.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp)
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (post.comments.isEmpty()) "প্রথম comment করুন" else "সবাই দেখতে পাবে",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp
+                    )
                 }
                 HorizontalDivider()
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -4247,34 +4361,116 @@ private fun ImmersiveVideoPage(
     }
 }
 
+/**
+ * Embed player for imported reels (v6.5). Loads ONLY an allowlisted provider embed
+ * URL (built by ReelLinks from provider+id — never stored HTML), only while its page
+ * is active, and destroys the WebView on leave so playback/audio cannot leak into
+ * neighbouring pages. Navigation outside the provider hosts is blocked.
+ */
 @Composable
-private fun AdminOEmbedWebView(html: String, active: Boolean, modifier: Modifier = Modifier) {
+private fun ReelEmbedWebView(embedUrl: String, modifier: Modifier = Modifier) {
+    val webViewRef = remember { mutableStateOf<WebView?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef.value?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                onPause()
+                removeAllViews()
+                destroy()
+            }
+            webViewRef.value = null
+        }
+    }
     AndroidView(
         modifier = modifier.background(Color.Black),
         factory = { context ->
             WebView(context).apply {
+                webViewRef.value = this
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
                 settings.setSupportZoom(false)
+                settings.builtInZoomControls = false
                 webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
-                        val scheme = request.url.scheme?.lowercase()
-                        return scheme != "https"
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView,
+                        request: android.webkit.WebResourceRequest
+                    ): Boolean {
+                        // Main-frame navigation may only stay on provider hosts.
+                        if (!request.isForMainFrame) return false
+                        return !ReelLinks.isAllowedEmbedHost(request.url.host)
                     }
                 }
                 setBackgroundColor(android.graphics.Color.BLACK)
+                tag = embedUrl
+                loadUrl(embedUrl)
             }
         },
         update = { webView ->
-            if (active) webView.onResume() else webView.onPause()
-            if (webView.tag != html) {
-                webView.tag = html
-                webView.loadDataWithBaseURL("https://oembed.local/", html, "text/html", "UTF-8", null)
+            webViewRef.value = webView
+            if (webView.tag != embedUrl) {
+                // Mute toggle reloads the player with the new muted flag.
+                webView.tag = embedUrl
+                webView.loadUrl(embedUrl)
             }
         }
+    )
+}
+
+/** Submit a YouTube/TikTok/Vimeo/Dailymotion link to Reels for admin approval. */
+@Composable
+private fun SubmitReelLinkDialog(viewModel: ChatViewModel, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    var link by remember { mutableStateOf("") }
+    var sending by remember { mutableStateOf(false) }
+    val parsed = remember(link) { ReelLinks.firstImportable(link) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Submit to Reels • Reels-এ পাঠান", fontWeight = FontWeight.Black) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "YouTube / TikTok / Vimeo / Dailymotion লিংক পাঠান। Admin approve করলে Reels-এ দেখাবে।",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = link, onValueChange = { link = it.take(600) },
+                    label = { Text("Video link") },
+                    placeholder = { Text("https://www.tiktok.com/@user/video/…") },
+                    singleLine = true, shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (link.isNotBlank()) {
+                    Text(
+                        if (parsed != null) "✓ ${parsed.providerLabel} link detected" else "Supported link নয় — full video link দিন।",
+                        fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        color = if (parsed != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = parsed != null && !sending,
+                onClick = {
+                    sending = true
+                    viewModel.submitReelLink(link) { _, message ->
+                        sending = false
+                        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                        onDismiss()
+                    }
+                }
+            ) {
+                if (sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                else Icon(Icons.Outlined.Link, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp)); Text("Send for approval")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Cancel")) } }
     )
 }
 
@@ -4332,10 +4528,27 @@ private fun AnimatedGlobalNotice(title: String, body: String, onDismiss: () -> U
 }
 
 @Composable
-private fun ReelSideAction(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, tint: Color = Color.White, onClick: () -> Unit) {
+private fun ReelSideAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color = Color.White,
+    popTrigger: Boolean? = null,
+    onClick: () -> Unit
+) {
+    // Pop animation when like/save toggles on.
+    val pop = remember { Animatable(1f) }
+    LaunchedEffect(popTrigger) {
+        if (popTrigger == true) {
+            pop.snapTo(1.35f)
+            pop.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium))
+        }
+    }
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
         IconButton(onClick = onClick, modifier = Modifier.size(42.dp).background(Color.Black.copy(.30f), CircleShape)) {
-            Icon(icon, label, tint = tint, modifier = Modifier.size(23.dp))
+            Icon(
+                icon, label, tint = tint,
+                modifier = Modifier.size(23.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value }
+            )
         }
         Text(label, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
     }
@@ -5404,6 +5617,69 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
 
 }
 
+/** First-load placeholder card for the feed; static when reduce-motion is on. */
+@Composable
+private fun FeedSkeletonCard() {
+    val reduceMotion = rememberReduceMotion()
+    val pulse = rememberInfiniteTransition(label = "feed_skeleton")
+    val alphaAnim by pulse.animateFloat(
+        .45f, .8f,
+        infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "feed_skeleton_alpha"
+    )
+    val alpha = if (reduceMotion) .6f else alphaAnim
+    val block = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = alpha)
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = .55f))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f), RoundedCornerShape(24.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Box(Modifier.size(44.dp).clip(CircleShape).background(block))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(Modifier.width(130.dp).height(13.dp).clip(RoundedCornerShape(6.dp)).background(block))
+                Box(Modifier.width(80.dp).height(10.dp).clip(RoundedCornerShape(5.dp)).background(block))
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(13.dp).clip(RoundedCornerShape(6.dp)).background(block))
+        Box(Modifier.fillMaxWidth(.72f).height(13.dp).clip(RoundedCornerShape(6.dp)).background(block))
+        Box(Modifier.fillMaxWidth().height(170.dp).clip(RoundedCornerShape(18.dp)).background(block))
+    }
+}
+
+/** First-load placeholder row for the chat list; static when reduce-motion is on. */
+@Composable
+private fun ChatSkeletonRow() {
+    val reduceMotion = rememberReduceMotion()
+    val pulse = rememberInfiniteTransition(label = "chat_skeleton")
+    val alphaAnim by pulse.animateFloat(
+        .45f, .8f,
+        infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "chat_skeleton_alpha"
+    )
+    val alpha = if (reduceMotion) .6f else alphaAnim
+    val block = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = alpha)
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(24.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .32f))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f), RoundedCornerShape(24.dp))
+            .padding(horizontal = 14.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Box(Modifier.size(52.dp).clip(CircleShape).background(block))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Box(Modifier.width(140.dp).height(14.dp).clip(RoundedCornerShape(7.dp)).background(block))
+            Box(Modifier.fillMaxWidth(.8f).height(11.dp).clip(RoundedCornerShape(6.dp)).background(block))
+        }
+        Box(Modifier.width(36.dp).height(10.dp).clip(RoundedCornerShape(5.dp)).background(block))
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatConversationUserItem(
@@ -5414,10 +5690,11 @@ fun ChatConversationUserItem(
     onSelect: () -> Unit,
     onLongPress: () -> Unit
 ) {
-    // Collect the dynamic last message between currentUser and otherUser
-    val lastMessageState by viewModel.getLastMessageFlow(user.uid).collectAsState(initial = null)
-    
     val currentUserId = FirebaseAuth.getInstance().currentUser?.uid ?: ""
+    // Collect the dynamic last message between currentUser and otherUser.
+    // remember(): one Room Flow per row instead of a fresh Flow on every recomposition.
+    val lastMessageFlow = remember(user.uid, currentUserId) { viewModel.getLastMessageFlow(user.uid) }
+    val lastMessageState by lastMessageFlow.collectAsState(initial = null)
     val unreadCounts by viewModel.unreadCountsState.collectAsState()
     val unreadCount = unreadCounts[user.uid] ?: 0
     val hasUnread = unreadCount > 0
@@ -6156,44 +6433,3 @@ fun HeartBurstOverlay(trigger: Int, modifier: Modifier = Modifier) {
     )
 }
 
-/** One row of the redesigned account menu: colored icon chip, bold label, optional chevron. */
-@Composable
-private fun AccountMenuRow(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    gradient: List<Color>,
-    label: String,
-    chevron: Boolean = true,
-    danger: Boolean = false,
-    onClick: () -> Unit
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(15.dp))
-            .background(
-                if (danger) Brush.linearGradient(listOf(Color(0xFFE11D48).copy(alpha = .16f), Color(0xFF9F1239).copy(alpha = .16f)))
-                else Brush.linearGradient(listOf(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .50f), MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .32f)))
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(Brush.linearGradient(gradient)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(icon, null, tint = Color.White, modifier = Modifier.size(20.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Text(
-            label,
-            modifier = Modifier.weight(1f),
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            color = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-        )
-        if (chevron) {
-            Icon(Icons.Default.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
-        }
-    }
-}

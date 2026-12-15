@@ -1,5 +1,12 @@
 package com.example.data
 
+import androidx.compose.runtime.Immutable
+
+// @Immutable on the four hot list models: every field is a val and updates always
+// replace the whole object (copy() / fresh Firestore parse). Collection fields are
+// treated as read-only everywhere (no in-place add/remove/put on a model's list or
+// map), so Compose may safely skip rows whose model compares equal.
+@Immutable
 data class User(
     val uid: String = "",
     val name: String = "",
@@ -60,6 +67,7 @@ data class MessageEditRecord(
     val editedBy: String = ""
 )
 
+@Immutable
 data class Message(
     val messageId: String = "",
     val senderId: String = "",
@@ -118,6 +126,7 @@ data class StoryComment(
     val timestamp: Long = 0L
 )
 
+@Immutable
 data class Post(
     val id: String = "",
     val senderId: String = "",
@@ -143,13 +152,29 @@ data class Post(
     val expiresAt: Long = 0L,
     val imageUrls: List<String> = emptyList(),
     val mediaReactions: Map<String, Map<String, String>> = emptyMap(),
-    /** Original admin-imported URL when the provider does not expose a direct media URL. */
+    /** Original imported URL (canonical provider page) for attribution / open-original. */
     val sourceUrl: String = "",
-    /** Sanitized provider embed markup; displayed only inside an isolated WebView. */
+    /**
+     * Legacy field from the disabled v4 importer. Raw provider HTML is NEVER stored or
+     * rendered any more (v6.5); the parser always leaves this blank. Kept only so old
+     * cached/serialized posts still decode.
+     */
     val embedHtml: String = "",
     val providerName: String = "",
     val thumbnailUrl: String = "",
     val isAdminReel: Boolean = false,
+    /** Link-import identity (v6.5): youtube | tiktok | vimeo | dailymotion. */
+    val provider: String = "",
+    val providerVideoId: String = "",
+    /** Allowlisted embed URL built from provider+id (see [ReelLinks.embedUrl]); never raw HTML. */
+    val embedUrl: String = "",
+    /** Original creator on the provider (attribution), e.g. "@someone" / channel name. */
+    val authorName: String = "",
+    val authorUrl: String = "",
+    /** Import category/tag chosen by the admin ("" for native posts). */
+    val category: String = "",
+    /** Uid that submitted the link for approval ("" for direct admin imports). */
+    val submittedBy: String = "",
     /** Admin library imports stay in Reels unless explicitly published everywhere. */
     val postEverywhere: Boolean = true,
     /** Created by the Auto AI post scheduler (Supabase edge function). */
@@ -173,6 +198,7 @@ data class PostComment(
     val replyToName: String = ""
 )
 
+@Immutable
 data class Group(
     val id: String = "",
     val name: String = "",
@@ -224,3 +250,152 @@ data class GroupMessage(
     /** Epoch millis after which the group message should be hidden/removed; 0 means persistent. */
     val expiresAt: Long = 0L
 )
+
+/**
+ * Link-import canonicalization + embed allowlist (v6.5), shared by the admin importer,
+ * the share hub and the Reels player. Mirrored in cloudflare-worker.js — keep the two
+ * in sync. Only provider + video id are ever stored; the embed URL is rebuilt here
+ * from the allowlist, so a tampered Firestore doc cannot point the WebView elsewhere.
+ */
+object ReelLinks {
+    data class Parsed(
+        val provider: String,
+        /** "" only for TikTok short links (vm./vt.) that still need server-side resolving. */
+        val videoId: String,
+        val canonicalUrl: String,
+        /** "@handle" when the URL itself carries it (TikTok), else "". */
+        val authorHandle: String = ""
+    ) {
+        val docId: String get() = if (videoId.isBlank()) "" else "reel_${provider}_$videoId"
+        val providerLabel: String get() = label(provider)
+    }
+
+    fun label(provider: String): String = when (provider.lowercase()) {
+        "youtube" -> "YouTube"
+        "tiktok" -> "TikTok"
+        "vimeo" -> "Vimeo"
+        "dailymotion" -> "Dailymotion"
+        else -> provider.replaceFirstChar { it.uppercase() }
+    }
+
+    private val urlRegex = Regex("""https?://[^\s<>"')\]]+""")
+
+    /** Every http(s) URL inside shared/pasted text, trailing punctuation trimmed. */
+    fun extractUrls(text: String): List<String> =
+        urlRegex.findAll(text).map { it.value.trimEnd('.', ',', ';', ':', '!', '?') }.distinct().toList()
+
+    /** First importable (YouTube/TikTok/Vimeo/Dailymotion) link in [text], if any. */
+    fun firstImportable(text: String): Parsed? =
+        extractUrls(text).firstNotNullOfOrNull { parse(it) }
+
+    fun parse(raw: String): Parsed? {
+        val value = raw.trim().trimEnd('.', ',', ';', ')', ']', '>')
+        val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("https", true) && !uri.scheme.equals("http", true)) return null
+        val host = uri.host?.lowercase(java.util.Locale.US)?.removePrefix("www.") ?: return null
+        val parts = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
+        fun query(name: String): String? = uri.rawQuery.orEmpty().split('&')
+            .firstOrNull { it.startsWith("$name=") }?.substringAfter('=')
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+        return when {
+            host == "youtu.be" -> parts.firstOrNull()?.takeIf(::isYoutubeId)
+                ?.let { Parsed("youtube", it, "https://www.youtube.com/watch?v=$it") }
+            host == "youtube.com" || host.endsWith(".youtube.com") ||
+                host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com") -> {
+                val id = when (parts.firstOrNull()) {
+                    "shorts", "embed", "live", "v" -> parts.getOrNull(1)
+                    else -> query("v")
+                }?.takeIf(::isYoutubeId) ?: return null
+                Parsed("youtube", id, "https://www.youtube.com/watch?v=$id")
+            }
+            host == "tiktok.com" || host.endsWith(".tiktok.com") -> {
+                val handle = parts.firstOrNull()?.takeIf { it.startsWith("@") }.orEmpty()
+                val id = when {
+                    parts.size >= 3 && handle.isNotBlank() && parts[1] == "video" -> parts[2]
+                    parts.firstOrNull() == "v" -> parts.getOrNull(1)?.substringBefore('.')
+                    parts.firstOrNull() == "embed" -> parts.getOrNull(1)
+                    parts.size >= 3 && parts[0] == "player" && parts[1] == "v1" -> parts[2]
+                    else -> null
+                }?.takeIf { it.matches(Regex("\\d{5,25}")) }
+                when {
+                    id != null -> Parsed(
+                        "tiktok", id,
+                        if (handle.isNotBlank()) "https://www.tiktok.com/$handle/video/$id"
+                        else "https://www.tiktok.com/video/$id",
+                        handle
+                    )
+                    // vm./vt. short links carry no id; the Worker resolves the redirect
+                    // (client fallback asks TikTok oEmbed, which echoes the id back).
+                    host.startsWith("vm.") || host.startsWith("vt.") ||
+                        (parts.size == 1 && !parts[0].startsWith("@")) ->
+                        Parsed("tiktok", "", "https://$host${uri.path.orEmpty()}")
+                    else -> null
+                }
+            }
+            host == "vimeo.com" || host.endsWith(".vimeo.com") -> {
+                val id = (if (parts.firstOrNull() == "video") parts.getOrNull(1) else parts.firstOrNull())
+                    ?.takeIf { it.matches(Regex("\\d{4,15}")) } ?: return null
+                Parsed("vimeo", id, "https://vimeo.com/$id")
+            }
+            host == "dailymotion.com" || host.endsWith(".dailymotion.com") || host == "dai.ly" -> {
+                val rawId = if (host == "dai.ly") parts.firstOrNull()
+                    else if (parts.firstOrNull() == "video") parts.getOrNull(1) else null
+                val id = rawId?.substringBefore('_')?.takeIf { it.matches(Regex("[A-Za-z0-9]{4,15}")) }
+                    ?: return null
+                Parsed("dailymotion", id, "https://www.dailymotion.com/video/$id")
+            }
+            else -> null
+        }
+    }
+
+    private fun isYoutubeId(id: String): Boolean = id.matches(Regex("[A-Za-z0-9_-]{6,20}"))
+
+    /** The ONLY embed URLs the Reels WebView may load. "" for unknown provider/id. */
+    fun embedUrl(provider: String, videoId: String, muted: Boolean = true): String {
+        if (videoId.isBlank() || !videoId.matches(Regex("[A-Za-z0-9_-]{1,30}"))) return ""
+        val mute = if (muted) 1 else 0
+        return when (provider.lowercase()) {
+            "youtube" -> "https://www.youtube-nocookie.com/embed/$videoId" +
+                "?autoplay=1&mute=$mute&playsinline=1&rel=0&enablejsapi=1"
+            "tiktok" -> "https://www.tiktok.com/player/v1/$videoId" +
+                "?autoplay=1&muted=$mute&controls=1&progress_bar=0&play_button=0" +
+                "&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0"
+            "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1"
+            "dailymotion" -> "https://www.dailymotion.com/embed/video/$videoId?autoplay=1&mute=$mute&playsinline=1"
+            else -> ""
+        }
+    }
+
+    /** Hosts the embed WebView may navigate to (player + its own subresources/pages). */
+    fun isAllowedEmbedHost(host: String?): Boolean {
+        val h = host?.lowercase(java.util.Locale.US) ?: return false
+        return h == "youtube-nocookie.com" || h.endsWith(".youtube-nocookie.com") ||
+            h == "youtube.com" || h.endsWith(".youtube.com") ||
+            h == "tiktok.com" || h.endsWith(".tiktok.com") ||
+            h == "vimeo.com" || h.endsWith(".vimeo.com") ||
+            h == "dailymotion.com" || h.endsWith(".dailymotion.com")
+    }
+
+    /** oEmbed endpoint for metadata; the response HTML is never stored or rendered. */
+    fun oEmbedUrl(parsed: Parsed): String {
+        val encoded = java.net.URLEncoder.encode(parsed.canonicalUrl, "UTF-8")
+        return when (parsed.provider) {
+            "youtube" -> "https://www.youtube.com/oembed?url=$encoded&format=json"
+            "tiktok" -> "https://www.tiktok.com/oembed?url=$encoded"
+            "vimeo" -> "https://vimeo.com/api/oembed.json?url=$encoded"
+            "dailymotion" -> "https://www.dailymotion.com/services/oembed?url=$encoded&format=json"
+            else -> ""
+        }
+    }
+}
+
+/** Playable embed URL for an imported post, rebuilt from the allowlist (never stored HTML). */
+fun Post.embedPlaybackUrl(muted: Boolean = true): String =
+    ReelLinks.embedUrl(provider, providerVideoId, muted)
+        .ifBlank {
+            // Docs written before provider/id existed: only trust embedUrl if it parses
+            // back to an allowlisted provider+id.
+            ReelLinks.parse(embedUrl)?.let { ReelLinks.embedUrl(it.provider, it.videoId, muted) }.orEmpty()
+        }
+
+val Post.isEmbedReel: Boolean get() = embedPlaybackUrl().isNotBlank()

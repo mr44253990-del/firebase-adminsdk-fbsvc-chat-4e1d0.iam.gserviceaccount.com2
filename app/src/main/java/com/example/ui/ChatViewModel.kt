@@ -37,6 +37,11 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -168,13 +173,57 @@ data class ActiveUploadState(
     val active: Boolean = false
 )
 
+data class ReelImportLineResult(
+    val url: String,
+    /** published | queued | duplicate | invalid */
+    val status: String,
+    val title: String = "",
+    val provider: String = "",
+    val reason: String = ""
+)
+
+/** One reel_import_queue doc (admin import queue + user submissions). */
+data class ReelQueueItem(
+    val id: String = "",
+    val provider: String = "",
+    val providerVideoId: String = "",
+    val providerName: String = "",
+    val sourceUrl: String = "",
+    val embedUrl: String = "",
+    val title: String = "",
+    val authorName: String = "",
+    val authorUrl: String = "",
+    val thumbnailUrl: String = "",
+    val category: String = "",
+    val tags: List<String> = emptyList(),
+    val postEverywhere: Boolean = false,
+    /** queued | pending_review | published | rejected */
+    val status: String = "",
+    val publishAt: Long = 0L,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val publishedAt: Long = 0L,
+    val importedBy: String = "",
+    val submittedBy: String = "",
+    val submittedByName: String = "",
+    val senderId: String = "",
+    val senderName: String = "",
+    val senderProfilePic: String = ""
+)
+
 data class AdminReelImportState(
     val importing: Boolean = false,
     val processed: Int = 0,
     val imported: Int = 0,
+    val queued: Int = 0,
     val skipped: Int = 0,
     val failed: Int = 0,
-    val message: String = ""
+    val message: String = "",
+    /** Which pipeline ran: Worker queue vs in-app fallback (shown in Admin UI). */
+    val pathUsed: String = "",
+    val results: List<ReelImportLineResult> = emptyList(),
+    val queue: List<ReelQueueItem> = emptyList(),
+    val queueLoading: Boolean = false
 )
 
 private class ProgressBytesRequestBody(
@@ -364,6 +413,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // Social Feed Posts state
     private val _postsState = MutableStateFlow<List<Post>>(emptyList())
     val postsState: StateFlow<List<Post>> = _postsState.asStateFlow()
+    /** True until the first feed snapshot (or error) arrives; drives skeleton rows. */
+    private val _postsLoading = MutableStateFlow(true)
+    val postsLoading: StateFlow<Boolean> = _postsLoading.asStateFlow()
     private val _loadingMorePosts = MutableStateFlow(false)
     val loadingMorePosts: StateFlow<Boolean> = _loadingMorePosts.asStateFlow()
     private val _hasMorePosts = MutableStateFlow(true)
@@ -428,6 +480,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val friendNotesState: StateFlow<Map<String, UserNote>> = _friendNotesState.asStateFlow()
     private val noteListeners = mutableMapOf<String, ListenerRegistration>()
 
+    /** True until the first directory snapshot (or error) arrives; drives chat-list skeletons. */
+    private val _usersLoading = MutableStateFlow(true)
+    val usersLoading: StateFlow<Boolean> = _usersLoading.asStateFlow()
     private val _filteredUsersState = MutableStateFlow<List<User>>(emptyList())
     val filteredUsersState: StateFlow<List<User>> = _filteredUsersState.asStateFlow()
 
@@ -1663,12 +1718,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         premiumRequestListener?.remove(); premiumRequestListener = null
         if (!admin) { _featureRequests.value = emptyList(); _premiumRequests.value = emptyList(); return }
         if (staffCan("support")) featureRequestListener = FirebaseFirestore.getInstance().collection("feature_requests")
+            .orderBy("createdAt", Query.Direction.DESCENDING).limit(300)
             .addSnapshotListener { snapshot, _ ->
                 _featureRequests.value = snapshot?.documents?.mapNotNull { it.toObject(FeatureRequest::class.java) }
                     ?.sortedByDescending { it.createdAt } ?: emptyList()
             }
         if (staffCan("premium")) premiumRequestListener = FirebaseFirestore.getInstance().collection("premium_requests")
-            .whereEqualTo("status", "pending")
+            .whereEqualTo("status", "pending").limit(300)
             .addSnapshotListener { snapshot, _ ->
                 _premiumRequests.value = snapshot?.documents?.mapNotNull { it.toObject(PremiumRequest::class.java) }
                     ?.sortedByDescending { it.createdAt } ?: emptyList()
@@ -2464,10 +2520,129 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun logout(onSuccess: () -> Unit) {
-        noteListeners.values.forEach { it.remove() }
-        noteListeners.clear()
+    /**
+     * Tears down every listener/job that belongs to the signed-in session, so an
+     * account switch cannot leak the previous account's directory, presence,
+     * stories, posts, groups, requests, unread counts, activity, backgrounds,
+     * sounds, profile views or chat/group listeners into the next session.
+     * Must run BEFORE signOut(): several RTDB removals resolve their path from
+     * the still-signed-in uid.
+     *
+     * Deliberately NOT stopped here (app-level config, started in init, needed
+     * by the login screen for auth methods / maintenance / worker routing, and
+     * not re-started by login()): flagship (Firestore + RTDB), storage routing
+     * and the RTDB global config. They are removed only when [final] is true
+     * (onCleared). Everything stopped here is re-registered by the login path
+     * (loadCurrentUserProfile / loadAllUsers / setupPresence / Home effect for
+     * AppPromotions; CloudMessageStore and AiPublicInfo re-attach via their
+     * own auth-state hooks).
+     */
+    private fun stopAllSessionListeners(final: Boolean = false) {
+        // Active 1:1 chat first, while activeChatId / uid still resolve.
+        val chatId = activeChatId
+        stopListeningToChat() // also typing / voice-recording / upload
+        stopTypingLoop()
+        activeChatThemeListener?.let { listener ->
+            if (chatId != null) runCatching {
+                getDatabaseInstance().getReference("chat_settings").child(chatId).child("theme")
+                    .removeEventListener(listener)
+            }
+        }
+        activeChatThemeListener = null
+        activeQuickReactionListener?.let { (ref, l) -> ref.removeEventListener(l) }; activeQuickReactionListener = null
+        activeReactionsListener?.let { (ref, l) -> ref.removeEventListener(l) }; activeReactionsListener = null
+        chatScreenRefs.clear()
+        activeChatId = null
+        _activeRecipientUser.value = null
+        _chatMessagesState.value = emptyList()
+
+        // Groups: list, open-group doc + live-call room, messages, voice.
+        groupsListener?.remove(); groupsListener = null
+        groupMessagesListener?.remove(); groupMessagesListener = null; groupMessagesGroupId = null
+        stopWatchingGroupLive()
+        stopListeningToGroupVoice()
+        _groupsState.value = emptyList()
+        _groupMessagesState.value = emptyList()
+        _activeGroup.value = null
+
+        // Directory + presence (incl. the .info/connected hook, which would
+        // otherwise re-publish the old uid as online on the next reconnect).
+        allUsersListener?.remove(); allUsersListener = null
+        presenceListener?.let { presenceRef?.removeEventListener(it) }; presenceListener = null; presenceRef = null
+        presenceTicker?.cancel(); presenceTicker = null
+        rawPresence = emptyMap()
+        connectedListener?.let { (ref, l) -> ref.removeEventListener(l) }; connectedListener = null
+        FirebaseAuth.getInstance().currentUser?.uid?.let { uid ->
+            runCatching { getDatabaseInstance().getReference("status").child(uid).onDisconnect().cancel() }
+        }
+        _usersState.value = emptyList()
+        _filteredUsersState.value = emptyList()
+        _usersLoading.value = true
+
+        // Stories + feed (head page and own-private merge).
+        storiesListener?.remove(); storiesListener = null
+        _storiesState.value = emptyList()
+        postsHeadListener?.remove(); postsHeadListener = null
+        ownPrivatePostsListener?.remove(); ownPrivatePostsListener = null
+        postsPageGeneration++
+        loadedPagedPosts.clear(); ownPrivatePosts.clear(); postsPageCursor = null
+        _postsState.value = emptyList()
+        _postsLoading.value = true
+        _loadingMorePosts.value = false
+        _hasMorePosts.value = true
+
+        // Requests, activity centre, unread, in-app notifications.
+        friendRequestListener?.remove(); friendRequestListener = null
+        sentFriendRequestListener?.remove(); sentFriendRequestListener = null
+        messageRequestListener?.remove(); messageRequestListener = null
+        sentMessageRequestListener?.remove(); sentMessageRequestListener = null
+        activityNotificationListener?.remove(); activityNotificationListener = null
+        notificationCacheJob?.cancel(); notificationCacheJob = null
+        unreadCountsListener?.let { (ref, l) -> ref.removeEventListener(l) }; unreadCountsListener = null
+        globalNotificationListener?.let { globalNotificationRef?.removeEventListener(it) }
+        globalNotificationListener = null; globalNotificationRef = null
+        _friendRequests.value = emptyList()
+        _sentFriendRequestIds.value = emptySet()
+        _messageRequests.value = emptyList()
+        _pendingMessageRequestRecipients.value = emptySet()
+        _activityNotifications.value = emptyList()
+        _unreadCountsState.value = emptyMap()
+        _inAppNotification.value = null
+        conversationIdsJob?.cancel(); conversationIdsJob = null
+        _conversationOrder.value = emptyList()
+        _conversationUserIds.value = emptySet()
+
+        // Profile, notes, backgrounds, sounds, profile views, admin queues.
+        currentUserProfileListener?.remove(); currentUserProfileListener = null
+        noteListeners.values.forEach { it.remove() }; noteListeners.clear()
         _friendNotesState.value = emptyMap()
+        chatBackgroundsListener?.remove(); chatBackgroundsListener = null
+        _chatBackgroundImages.value = emptyList()
+        soundConfigListener?.remove(); soundConfigListener = null
+        _globalSoundUrls.value = emptyMap()
+        profileViewsListener?.let { listener -> profileViewsRef?.removeEventListener(listener) }
+        profileViewsListener = null; profileViewsRef = null
+        featureRequestListener?.remove(); featureRequestListener = null
+        premiumRequestListener?.remove(); premiumRequestListener = null
+        _featureRequests.value = emptyList()
+        _premiumRequests.value = emptyList()
+        lastStaffKey = ""
+
+        // Session-scoped singletons (re-attach on next sign-in, see doc above).
+        AppPromotions.stop()
+        CloudMessageStore.stop()
+        AiPublicInfo.stop()
+
+        if (final) {
+            flagshipListener?.remove(); flagshipListener = null
+            flagshipRtdbListener?.let { flagshipRtdbRef?.removeEventListener(it) }
+            flagshipRtdbListener = null; flagshipRtdbRef = null
+            storageConfigListener?.remove(); storageConfigListener = null
+            globalConfigListener?.let { (ref, l) -> ref.removeEventListener(l) }; globalConfigListener = null
+        }
+    }
+
+    fun logout(onSuccess: () -> Unit) {
         try {
             val uid = FirebaseAuth.getInstance().currentUser?.uid
             if (uid != null) {
@@ -2483,18 +2658,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 app.getSharedPreferences("convo_device_session", Context.MODE_PRIVATE).edit().remove("id").apply()
             }
             _mfaGate.value = null
+            // Full session teardown while the uid still resolves (see above);
+            // app-level flagship/storage/global config survive for the login screen.
+            stopAllSessionListeners()
             FirebaseAuth.getInstance().signOut()
-            currentUserProfileListener?.remove()
-            currentUserProfileListener = null
             _currentUserState.value = null
-            _usersState.value = emptyList()
-            _filteredUsersState.value = emptyList()
-            _chatMessagesState.value = emptyList()
-            activeChatId = null
-            stopListeningToChat()
-            stopListeningToTyping()
-            CloudMessageStore.stop()
-            AiPublicInfo.stop()
             onSuccess()
         } catch (e: Exception) {
             Log.e("Auth", "Logout failed: ${e.message}")
@@ -2707,6 +2875,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadAllUsers() {
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: return
+        if (_usersState.value.isEmpty()) _usersLoading.value = true
         allUsersListener?.remove()
         // v6.3 split: normal users read the public mirror (no dob/token/phone
         // hash/device fields). Admin/staff keep reading canonical `users` so
@@ -2714,6 +2883,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val directoryCollection = if (isCurrentAdmin() || staffCan("users")) "users" else com.example.data.PublicProfile.COLLECTION
         allUsersListener = FirebaseFirestore.getInstance().collection(directoryCollection)
             .addSnapshotListener { snapshot, error ->
+                _usersLoading.value = false
                 if (error != null) {
                     Log.e("FIRESTORE", "Listen failed: ${error.message}")
                     return@addSnapshotListener
@@ -2974,7 +3144,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         presenceTicker?.cancel()
         presenceTicker = viewModelScope.launch {
             while (true) {
-                kotlinx.coroutines.delay(5_000L) // v5.7: was 20 s — the green dot now reacts within 5 s
+                kotlinx.coroutines.delay(15_000L) // lease expiry is minute-scale; 15 s is plenty and quarters the wake-ups
                 if (rawPresence.isNotEmpty()) applyPresence()
             }
         }
@@ -3002,7 +3172,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (updated != user) changed = true
             updated
         }
-        if (!changed && _filteredUsersState.value.isNotEmpty()) return
+        // Nothing visible changed (same online flags / lastActive): skip the
+        // full-list sort + republish. Also stops the ticker overwriting an
+        // active search filter with the unfiltered list.
+        if (!changed) return
 
         // Active contacts rise to the top; stale leases remain visible but are sorted below.
         val sortedUsers = updatedUsers.sortedWith(
@@ -3784,7 +3957,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         friendRequestListener = FirebaseFirestore.getInstance().collection("friend_requests")
-            .whereEqualTo("receiverId", uid)
+            .whereEqualTo("receiverId", uid).limit(300)
             .addSnapshotListener { snapshot, _ ->
                 _friendRequests.value = snapshot?.documents?.mapNotNull { doc ->
                     try {
@@ -3803,7 +3976,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         sentFriendRequestListener?.remove()
         sentFriendRequestListener = FirebaseFirestore.getInstance().collection("friend_requests")
-            .whereEqualTo("senderId", uid)
+            .whereEqualTo("senderId", uid).limit(300)
             .addSnapshotListener { snapshot, _ ->
                 _sentFriendRequestIds.value = snapshot?.documents
                     ?.filter { (it.getString("status") ?: "pending") == "pending" }
@@ -3812,7 +3985,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         messageRequestListener?.remove()
         messageRequestListener = FirebaseFirestore.getInstance().collection("message_requests")
-            .whereEqualTo("receiverId", uid)
+            .whereEqualTo("receiverId", uid).limit(300)
             .addSnapshotListener { snapshot, _ ->
                 _messageRequests.value = snapshot?.documents?.mapNotNull { doc ->
                     try {
@@ -3831,7 +4004,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         sentMessageRequestListener?.remove()
         sentMessageRequestListener = FirebaseFirestore.getInstance().collection("message_requests")
-            .whereEqualTo("senderId", uid)
+            .whereEqualTo("senderId", uid).limit(300)
             .addSnapshotListener { snapshot, _ ->
                 _pendingMessageRequestRecipients.value = snapshot?.documents
                     ?.filter { (it.getString("status") ?: "pending") == "pending" }
@@ -3947,6 +4120,62 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         Log.w("PROFILE_LOOKUP", "Could not load scanned profile: ${error.message}")
                         onResult(null)
                     }
+            }
+    }
+
+    /**
+     * Deep-link fallback (v6.5): fetch one post by id when it is not in the feed
+     * cache. [parsePostDocument] already hides private posts of other people,
+     * blocked authors and expired posts, so null means missing-or-private.
+     */
+    fun loadPostById(postId: String, onResult: (Post?) -> Unit) {
+        val cleanId = postId.trim()
+        if (cleanId.isBlank()) {
+            onResult(null)
+            return
+        }
+        val myUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+        val myBlocked = _currentUserState.value?.blockedUsers ?: emptyList()
+        FirebaseFirestore.getInstance().collection("posts").document(cleanId).get()
+            .addOnSuccessListener { doc ->
+                onResult(if (doc.exists()) parsePostDocument(doc, myUid, myBlocked) else null)
+            }
+            .addOnFailureListener { error ->
+                Log.w("POST_LOOKUP", "Could not load linked post: ${error.message}")
+                onResult(null)
+            }
+    }
+
+    /** Deep-link fallback (v6.5): fetch one group by id when it is not loaded yet. */
+    fun loadGroupById(groupId: String, onResult: (Group?) -> Unit) {
+        val cleanId = groupId.trim()
+        if (cleanId.isBlank()) {
+            onResult(null)
+            return
+        }
+        FirebaseFirestore.getInstance().collection("groups").document(cleanId).get()
+            .addOnSuccessListener { doc ->
+                if (!doc.exists()) {
+                    onResult(null)
+                    return@addOnSuccessListener
+                }
+                val members = (doc.get("members") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                onResult(
+                    runCatching { doc.toObject(Group::class.java)?.copy(id = doc.id, members = members) }.getOrNull()
+                        ?: Group(
+                            id = doc.id,
+                            name = doc.getString("name") ?: "",
+                            profileUrl = doc.getString("profileUrl") ?: "",
+                            members = members,
+                            createdAt = doc.getLong("createdAt") ?: 0L,
+                            lastMessage = doc.getString("lastMessage") ?: "",
+                            createdBy = doc.getString("createdBy") ?: ""
+                        )
+                )
+            }
+            .addOnFailureListener { error ->
+                Log.w("GROUP_LOOKUP", "Could not load linked group: ${error.message}")
+                onResult(null)
             }
     }
 
@@ -5360,179 +5589,449 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun isCurrentAdmin(): Boolean = FirebaseAuth.getInstance().currentUser?.email?.lowercase()?.trim()?.trimEnd('.') == "mr4425390@gmail.com"
 
-    private fun youtubeVideoId(url: String): String? = runCatching {
-        val uri = java.net.URI(url)
-        val host = uri.host?.lowercase(Locale.US).orEmpty()
-        val pathParts = uri.path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
-        val candidate = when {
-            host == "youtu.be" -> pathParts.firstOrNull()
-            host == "youtube.com" || host == "www.youtube.com" || host == "m.youtube.com" || host == "youtube-nocookie.com" || host == "www.youtube-nocookie.com" || host.endsWith(".youtube.com") -> when {
-                pathParts.firstOrNull() == "shorts" -> pathParts.getOrNull(1)
-                pathParts.firstOrNull() == "embed" -> pathParts.getOrNull(1)
-                else -> uri.rawQuery.orEmpty().split('&').firstOrNull { it.startsWith("v=") }?.substringAfter('=')
-            }
-            else -> null
-        }
-        candidate?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{6,20}")) }
-    }.getOrNull()
+    // ---- Link import + Reels queue (v6.5) -------------------------------------------
+    // Primary path: Worker API 57 (/admin/reels/import, queue, /reels/submit) which
+    // canonicalizes, dedupes by reel_{provider}_{videoId} and drip-publishes via cron.
+    // Fallback: when the deployed Worker is older (UNKNOWN_ROUTE/404), the same work
+    // runs in-app through oEmbed + create-only Firestore writes, publishing immediately
+    // (drip needs the Worker). Either way re-import never touches an existing post, so
+    // reactions/comments/views survive. Raw oEmbed HTML is never stored or rendered.
 
-    private fun normalizeImportUrl(raw: String): String? = runCatching {
-        val value = raw.trim()
-        val uri = java.net.URI(value)
-        require(uri.scheme.equals("https", ignoreCase = true))
-        require(!uri.host.isNullOrBlank())
-        value.take(2048)
-    }.getOrNull()
-
-    private fun sanitizeOEmbedHtml(raw: String): String {
-        val iframe = Regex("(?is)<iframe\\b[^>]*\\bsrc\\s*=\\s*[\\\"'](https://[^\\\"']+)[\\\"'][^>]*>\\s*</iframe>")
-            .find(raw)?.let { match ->
-                val src = match.groupValues[1].replace("&amp;", "&").replace("\"", "&quot;")
-                "<iframe src=\"$src\" width=\"100%\" height=\"100%\" frameborder=\"0\" allowfullscreen></iframe>"
-            }
-        return iframe.orEmpty()
-    }
-
-    private fun discoverOEmbed(sourceUrl: String): JSONObject? {
-        val client = OkHttpClient.Builder().callTimeout(20, TimeUnit.SECONDS).build()
-        youtubeVideoId(sourceUrl)?.let {
-            val youtubeEndpoint = "https://www.youtube.com/oembed?url=" + java.net.URLEncoder.encode(sourceUrl, "UTF-8") + "&format=json"
-            val request = Request.Builder().url(youtubeEndpoint).header("User-Agent", "ConvoChat/4.1 oEmbed importer").get().build()
-            return client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else JSONObject(response.body?.string().orEmpty())
+    private suspend fun workerPostAwait(path: String, payload: JSONObject): Pair<Boolean, JSONObject> =
+        suspendCancellableCoroutine { cont ->
+            workerSecurityPost(path, payload) { ok, json ->
+                if (cont.isActive) cont.resume(ok to json)
             }
         }
-        val page = Request.Builder().url(sourceUrl).header("User-Agent", "ConvoChat/4.1 oEmbed importer").get().build()
-        val html = client.newCall(page).execute().use { response ->
-            if (!response.isSuccessful) return null
-            response.body?.string().orEmpty().take(1_500_000)
-        }
-        val href = sequenceOf(
-            Regex("(?is)<link[^>]+href=[\\\"']([^\\\"']+)[\\\"'][^>]+type=[\\\"']application/json\\+oembed[\\\"']"),
-            Regex("(?is)<link[^>]+type=[\\\"']application/json\\+oembed[\\\"'][^>]+href=[\\\"']([^\\\"']+)[\\\"']")
-        ).mapNotNull { it.find(html)?.groupValues?.getOrNull(1) }.firstOrNull() ?: return null
-        val endpoint = java.net.URI(sourceUrl).resolve(href).toString()
-        val separator = if (endpoint.contains('?')) '&' else '?'
-        val requestUrl = endpoint + separator + "url=" + java.net.URLEncoder.encode(sourceUrl, "UTF-8") + "&format=json&maxwidth=1080&maxheight=1920"
-        val request = Request.Builder().url(requestUrl).header("User-Agent", "ConvoChat/4.1 oEmbed importer").get().build()
-        return client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) null else JSONObject(response.body?.string().orEmpty())
-        }
-    }
 
-    @Deprecated("Admin link-based Reels are disabled because provider embeds are not reliable in the native feed.")
-    fun importAdminReelsFromText(text: String, postEverywhere: Boolean = false) {
-        _adminReelImportState.value = AdminReelImportState(message = "Admin link-based Reels are disabled. Create a native Reel instead.")
-        return
-        if (!isCurrentAdmin()) {
-            _adminReelImportState.value = AdminReelImportState(message = "Only the configured administrator can import Reels.")
+    private fun isOutdatedWorkerAnswer(json: JSONObject): Boolean =
+        json.optBoolean("outdatedWorker") || json.optString("code") == "UNKNOWN_ROUTE" ||
+            json.optInt("httpCode") == 404
+
+    fun importAdminReelsFromText(
+        text: String,
+        postEverywhere: Boolean = false,
+        dripPerHour: Int = 0,
+        category: String = ""
+    ) {
+        if (!staffCan("posts")) {
+            _adminReelImportState.value = _adminReelImportState.value.copy(
+                importing = false, message = "Only the admin / staff with the posts permission can import Reels."
+            )
             return
         }
         val urls = text.lineSequence()
             .map { it.trim().removePrefix("\uFEFF") }
             .filter { it.isNotBlank() && !it.startsWith('#') }
-            .mapNotNull(::normalizeImportUrl)
-            .distinct()
-            .take(500)
-            .toList()
+            .flatMap { ReelLinks.extractUrls(it).asSequence() }
+            .distinct().take(500).toList()
         if (urls.isEmpty()) {
-            _adminReelImportState.value = AdminReelImportState(message = "No valid HTTPS links were found.")
+            _adminReelImportState.value = _adminReelImportState.value.copy(
+                importing = false, message = "No links found. Paste YouTube / TikTok / Vimeo / Dailymotion links, one per line."
+            )
             return
         }
-        _adminReelImportState.value = AdminReelImportState(importing = true, message = "Reading provider metadata…")
-        val admin = getCurrentUserOrFallback() ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            val records = mutableListOf<Pair<String, Map<String, Any?>>>()
-            var skipped = 0
-            var failed = 0
-            val failureDetails = mutableListOf<String>()
-            urls.forEachIndexed { index, sourceUrl ->
-                runCatching {
-                    val metadata = discoverOEmbed(sourceUrl) ?: youtubeVideoId(sourceUrl)?.let { id ->
-                        JSONObject().apply {
-                            put("type", "video")
-                            put("title", "YouTube video")
-                            put("provider_name", "YouTube")
-                            put("url", "https://www.youtube.com/embed/$id")
-                        }
-                    } ?: error("No public oEmbed response")
-                    val type = metadata.optString("type", "link")
-                    val title = metadata.optString("title").ifBlank { sourceUrl }
-                    val youtubeId = youtubeVideoId(sourceUrl)
-                    val discoveredEmbed = sanitizeOEmbedHtml(metadata.optString("html"))
-                    val embedHtml = discoveredEmbed.ifBlank {
-                        youtubeId?.let { id -> "<iframe src=\"https://www.youtube.com/embed/$id?rel=0&modestbranding=1\" width=\"100%\" height=\"100%\" frameborder=\"0\" allow=\"accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share\" allowfullscreen></iframe>" }.orEmpty()
-                    }
-                    val thumbnail = metadata.optString("thumbnail_url").takeIf { it.startsWith("https://") }.orEmpty()
-                    val directUrl = metadata.optString("url").takeIf { it.startsWith("https://") && type == "video" }.orEmpty()
-                    if (embedHtml.isBlank() && directUrl.isBlank() && thumbnail.isBlank()) error("Provider returned no usable media")
-                    val docId = "admin_${sha256(sourceUrl).take(40)}"
-                    val data = hashMapOf<String, Any?>(
-                        "senderId" to admin.uid,
-                        "senderName" to (admin.name.ifBlank { "Convo Admin" }),
-                        "senderProfilePic" to admin.profileImageUrl,
-                        "text" to title,
-                        "title" to title,
-                        "imageUrl" to thumbnail,
-                        "imageUrls" to listOfNotNull(thumbnail.takeIf { it.isNotBlank() }),
-                        "videoUrl" to directUrl,
-                        "sourceUrl" to sourceUrl,
-                        "embedHtml" to embedHtml,
-                        "providerName" to metadata.optString("provider_name", "External provider"),
-                        "thumbnailUrl" to thumbnail,
-                        "isAdminReel" to true,
-                        "postEverywhere" to postEverywhere,
-                        "isReel" to true,
-                        "isPrivate" to false,
-                        "timestamp" to System.currentTimeMillis(),
-                        "viewsCount" to 0,
-                        "reactions" to emptyMap<String, String>(),
-                        "comments" to emptyList<Map<String, Any>>(),
-                        "tags" to listOf("admin", "imported", "reel")
-                    )
-                    records += docId to data
-                }.onFailure { error ->
-                    val detail = "${sourceUrl.take(72)}: ${error.localizedMessage ?: "provider error"}"
-                    if (failureDetails.size < 3) failureDetails += detail
-                    if (error.message?.contains("No public", true) == true || error.message?.contains("no usable", true) == true) skipped++ else failed++
+        val cleanCategory = category.trim().take(40)
+        _adminReelImportState.value = _adminReelImportState.value.copy(
+            importing = true, processed = 0, imported = 0, queued = 0, skipped = 0, failed = 0,
+            results = emptyList(), pathUsed = "Worker (server queue)",
+            message = "Importing ${urls.size} link(s) via Worker…"
+        )
+        viewModelScope.launch {
+            val all = mutableListOf<ReelImportLineResult>()
+            // Small batches: the Worker validates + oEmbeds each link and Cloudflare's
+            // free plan caps subrequests per invocation.
+            for ((batchIndex, batch) in urls.chunked(10).withIndex()) {
+                val (ok, json) = workerPostAwait(
+                    "/admin/reels/import",
+                    JSONObject()
+                        .put("urls", JSONArray(batch))
+                        .put("postEverywhere", postEverywhere)
+                        .put("dripPerHour", dripPerHour.coerceIn(0, 600))
+                        .put("category", cleanCategory)
+                )
+                if (!ok && batchIndex == 0 && isOutdatedWorkerAnswer(json)) {
+                    importAdminReelsInApp(urls, postEverywhere, cleanCategory)
+                    return@launch
                 }
-                withContext(Dispatchers.Main) { _adminReelImportState.value = _adminReelImportState.value.copy(processed = index + 1, skipped = skipped, failed = failed, message = "Reading ${index + 1}/${urls.size}…") }
+                if (!ok) {
+                    _adminReelImportState.value = _adminReelImportState.value.copy(
+                        importing = false, results = all.toList(),
+                        message = "Import stopped: ${json.optString("error", "Worker request failed")}"
+                    )
+                    return@launch
+                }
+                val rows = json.optJSONArray("results") ?: JSONArray()
+                for (i in 0 until rows.length()) {
+                    val row = rows.optJSONObject(i) ?: continue
+                    all += ReelImportLineResult(
+                        url = row.optString("url"), status = row.optString("status"),
+                        title = row.optString("title"), provider = row.optString("provider"),
+                        reason = row.optString("reason")
+                    )
+                }
+                _adminReelImportState.value = _adminReelImportState.value.copy(
+                    processed = all.size, results = all.toList(),
+                    imported = all.count { it.status == "published" },
+                    queued = all.count { it.status == "queued" },
+                    skipped = all.count { it.status == "duplicate" },
+                    failed = all.count { it.status == "invalid" },
+                    message = "Importing… ${all.size}/${urls.size}"
+                )
             }
-            withContext(Dispatchers.Main) {
-                commitImportedAdminReels(records, 0, skipped, failed, failureDetails.joinToString(" | "))
+            val published = all.count { it.status == "published" }
+            val queuedCount = all.count { it.status == "queued" }
+            _adminReelImportState.value = _adminReelImportState.value.copy(
+                importing = false,
+                message = buildString {
+                    append("Done via Worker: $published published")
+                    if (queuedCount > 0) append(", $queuedCount queued (drip $dripPerHour/hour — needs the Worker cron trigger)")
+                    append(", ${all.count { it.status == "duplicate" }} duplicate, ${all.count { it.status == "invalid" }} invalid.")
+                }
+            )
+            loadReelQueue()
+            if (published > 0) loadPosts()
+        }
+    }
+
+    /** In-app fallback for an outdated Worker: oEmbed + create-only publish, no drip. */
+    private suspend fun importAdminReelsInApp(urls: List<String>, postEverywhere: Boolean, category: String) {
+        val me = getCurrentUserOrFallback() ?: run {
+            _adminReelImportState.value = _adminReelImportState.value.copy(importing = false, message = "Not signed in.")
+            return
+        }
+        _adminReelImportState.value = _adminReelImportState.value.copy(
+            pathUsed = "In-app fallback (Worker outdated — update it for queue/drip)",
+            message = "Worker is outdated; importing in-app instead…"
+        )
+        val results = withContext(Dispatchers.IO) {
+            val out = mutableListOf<ReelImportLineResult>()
+            for (chunk in urls.chunked(5)) {
+                val rows = coroutineScope {
+                    chunk.map { url ->
+                        async {
+                            runCatching {
+                                val item = buildReelQueueItemClient(
+                                    url, status = "published", category = category,
+                                    postEverywhere = postEverywhere, importedBy = me.uid,
+                                    submittedBy = "", submittedByName = "", publisher = me
+                                ) ?: return@async ReelImportLineResult(url, "invalid", reason = "Not a supported video link")
+                                val db = FirebaseFirestore.getInstance()
+                                val postRef = db.collection("posts").document(item.id)
+                                if (Tasks.await(postRef.get()).exists()) {
+                                    ReelImportLineResult(url, "duplicate", item.title, item.provider)
+                                } else {
+                                    Tasks.await(postRef.set(reelPostMap(item, me, System.currentTimeMillis())))
+                                    // Library record so the queue screen can show it too.
+                                    runCatching {
+                                        Tasks.await(db.collection("reel_import_queue").document(item.id)
+                                            .set(reelQueueMap(item.copy(status = "published", publishedAt = System.currentTimeMillis()))))
+                                    }
+                                    ReelImportLineResult(url, "published", item.title, item.provider)
+                                }
+                            }.getOrElse { ReelImportLineResult(url, "invalid", reason = it.localizedMessage ?: "Import failed") }
+                        }
+                    }.awaitAll()
+                }
+                out += rows
+                withContext(Dispatchers.Main) {
+                    _adminReelImportState.value = _adminReelImportState.value.copy(
+                        processed = out.size, results = out.toList(),
+                        imported = out.count { it.status == "published" },
+                        skipped = out.count { it.status == "duplicate" },
+                        failed = out.count { it.status == "invalid" },
+                        message = "Importing in-app… ${out.size}/${urls.size}"
+                    )
+                }
+            }
+            out
+        }
+        _adminReelImportState.value = _adminReelImportState.value.copy(
+            importing = false,
+            message = "Done via in-app fallback: ${results.count { it.status == "published" }} published now, " +
+                "${results.count { it.status == "duplicate" }} duplicate, ${results.count { it.status == "invalid" }} invalid. " +
+                "Update the Worker (Admin → Server health) to enable the queue + drip."
+        )
+        loadReelQueue()
+        loadPosts()
+    }
+
+    /** Canonicalize + oEmbed-enrich one link client-side (mirror of the Worker helper). */
+    private fun buildReelQueueItemClient(
+        rawUrl: String, status: String, category: String, postEverywhere: Boolean,
+        importedBy: String, submittedBy: String, submittedByName: String, publisher: User?
+    ): ReelQueueItem? {
+        var parsed = ReelLinks.parse(rawUrl) ?: return null
+        val meta = fetchReelOEmbed(parsed)
+        if (parsed.videoId.isBlank()) {
+            // TikTok short link: oEmbed echoes the id in its embed HTML — read the id
+            // only; the HTML itself is never stored or rendered.
+            val html = meta?.optString("html").orEmpty()
+            val id = Regex("""data-video-id=["'](\d{5,25})["']""").find(html)?.groupValues?.get(1)
+                ?: Regex("""/video/(\d{5,25})""").find(html)?.groupValues?.get(1)
+                ?: Regex("""player/v1/(\d{5,25})""").find(html)?.groupValues?.get(1)
+                ?: return null
+            parsed = parsed.copy(videoId = id, canonicalUrl = "https://www.tiktok.com/video/$id")
+        }
+        val authorName = meta?.optString("author_name").orEmpty().ifBlank { parsed.authorHandle }.take(120)
+        // TikTok oEmbed often returns no title/thumbnail — embed-only is fine.
+        val title = meta?.optString("title").orEmpty().trim().take(300).ifBlank {
+            if (parsed.provider == "tiktok") {
+                if (authorName.isNotBlank()) "$authorName on TikTok" else "TikTok video"
+            } else "${ReelLinks.label(parsed.provider)} video"
+        }
+        val thumbnail = meta?.optString("thumbnail_url").orEmpty().takeIf { it.startsWith("https://") }.orEmpty()
+        val now = System.currentTimeMillis()
+        val tags = mutableListOf("imported", "reel", parsed.provider)
+        if (category.isNotBlank()) tags += category.lowercase(Locale.US).replace(Regex("\\s+"), "-").take(40)
+        return ReelQueueItem(
+            id = parsed.docId, provider = parsed.provider, providerVideoId = parsed.videoId,
+            providerName = ReelLinks.label(parsed.provider), sourceUrl = parsed.canonicalUrl,
+            embedUrl = ReelLinks.embedUrl(parsed.provider, parsed.videoId),
+            title = title, authorName = authorName,
+            authorUrl = meta?.optString("author_url").orEmpty().takeIf { it.startsWith("https://") }.orEmpty(),
+            thumbnailUrl = thumbnail, category = category, tags = tags,
+            postEverywhere = postEverywhere, status = status, publishAt = 0L,
+            createdAt = now, updatedAt = now, publishedAt = 0L,
+            importedBy = importedBy, submittedBy = submittedBy, submittedByName = submittedByName,
+            senderId = publisher?.uid.orEmpty(), senderName = publisher?.name.orEmpty(),
+            senderProfilePic = publisher?.profileImageUrl.orEmpty()
+        )
+    }
+
+    private fun fetchReelOEmbed(parsed: ReelLinks.Parsed): JSONObject? = runCatching {
+        val endpoint = ReelLinks.oEmbedUrl(parsed)
+        if (endpoint.isBlank()) return null
+        val client = OkHttpClient.Builder().callTimeout(12, TimeUnit.SECONDS).build()
+        val request = Request.Builder().url(endpoint)
+            .header("User-Agent", "ConvoChat/6.5 oEmbed importer")
+            .header("Accept", "application/json").get().build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) null else JSONObject(response.body?.string().orEmpty())
+        }
+    }.getOrNull()
+
+    private fun reelQueueMap(item: ReelQueueItem): Map<String, Any?> = mapOf(
+        "id" to item.id, "provider" to item.provider, "providerVideoId" to item.providerVideoId,
+        "providerName" to item.providerName, "sourceUrl" to item.sourceUrl, "embedUrl" to item.embedUrl,
+        "title" to item.title, "authorName" to item.authorName, "authorUrl" to item.authorUrl,
+        "thumbnailUrl" to item.thumbnailUrl, "category" to item.category, "tags" to item.tags,
+        "postEverywhere" to item.postEverywhere, "status" to item.status,
+        "publishAt" to item.publishAt, "createdAt" to item.createdAt, "updatedAt" to item.updatedAt,
+        "publishedAt" to item.publishedAt, "importedBy" to item.importedBy,
+        "submittedBy" to item.submittedBy, "submittedByName" to item.submittedByName,
+        "senderId" to item.senderId, "senderName" to item.senderName,
+        "senderProfilePic" to item.senderProfilePic
+    )
+
+    /** Post doc for a queue item; publisher owns it (never the submitting user). */
+    private fun reelPostMap(item: ReelQueueItem, publisher: User, now: Long): Map<String, Any?> = mapOf(
+        "senderId" to item.senderId.ifBlank { publisher.uid },
+        "senderName" to item.senderName.ifBlank { publisher.name.ifBlank { "Convo Admin" } },
+        "senderProfilePic" to item.senderProfilePic.ifBlank { publisher.profileImageUrl },
+        "text" to item.title, "title" to item.title,
+        "imageUrl" to item.thumbnailUrl,
+        "imageUrls" to listOfNotNull(item.thumbnailUrl.takeIf { it.isNotBlank() }),
+        "audioUrl" to "", "videoUrl" to "",
+        "sourceUrl" to item.sourceUrl, "provider" to item.provider,
+        "providerVideoId" to item.providerVideoId, "providerName" to item.providerName,
+        "embedUrl" to item.embedUrl.ifBlank { ReelLinks.embedUrl(item.provider, item.providerVideoId) },
+        "authorName" to item.authorName, "authorUrl" to item.authorUrl,
+        "thumbnailUrl" to item.thumbnailUrl, "category" to item.category,
+        "submittedBy" to item.submittedBy,
+        "isAdminReel" to true, "isReel" to true, "postEverywhere" to item.postEverywhere,
+        "isPrivate" to false, "timestamp" to now, "viewsCount" to 0,
+        "reactions" to emptyMap<String, String>(), "comments" to emptyList<Map<String, Any>>(),
+        "tags" to item.tags, "taggedUserIds" to emptyList<String>(),
+        "feeling" to "", "backgroundStyle" to "glass", "textAnimation" to "none",
+        "r2ObjectKeys" to emptyList<String>(), "expiresAt" to 0L,
+        "mediaReactions" to emptyMap<String, Any>(),
+        "autoGenerated" to false, "autoPostType" to ""
+    )
+
+    private fun reelQueueItemFromMap(id: String, get: (String) -> Any?): ReelQueueItem = ReelQueueItem(
+        id = id,
+        provider = get("provider") as? String ?: "",
+        providerVideoId = get("providerVideoId") as? String ?: "",
+        providerName = get("providerName") as? String ?: "",
+        sourceUrl = get("sourceUrl") as? String ?: "",
+        embedUrl = get("embedUrl") as? String ?: "",
+        title = get("title") as? String ?: "",
+        authorName = get("authorName") as? String ?: "",
+        authorUrl = get("authorUrl") as? String ?: "",
+        thumbnailUrl = get("thumbnailUrl") as? String ?: "",
+        category = get("category") as? String ?: "",
+        tags = when (val rawTags = get("tags")) {
+            is List<*> -> rawTags.mapNotNull { it as? String }
+            is JSONArray -> (0 until rawTags.length()).mapNotNull { rawTags.optString(it).takeIf { t -> t.isNotBlank() } }
+            else -> emptyList()
+        },
+        postEverywhere = get("postEverywhere") as? Boolean ?: false,
+        status = get("status") as? String ?: "",
+        publishAt = (get("publishAt") as? Number)?.toLong() ?: 0L,
+        createdAt = (get("createdAt") as? Number)?.toLong() ?: 0L,
+        updatedAt = (get("updatedAt") as? Number)?.toLong() ?: 0L,
+        publishedAt = (get("publishedAt") as? Number)?.toLong() ?: 0L,
+        importedBy = get("importedBy") as? String ?: "",
+        submittedBy = get("submittedBy") as? String ?: "",
+        submittedByName = get("submittedByName") as? String ?: "",
+        senderId = get("senderId") as? String ?: "",
+        senderName = get("senderName") as? String ?: "",
+        senderProfilePic = get("senderProfilePic") as? String ?: ""
+    )
+
+    fun loadReelQueue() {
+        if (!staffCan("posts")) return
+        _adminReelImportState.value = _adminReelImportState.value.copy(queueLoading = true)
+        viewModelScope.launch {
+            val (ok, json) = workerPostAwait("/admin/reels/queue/list", JSONObject())
+            val items = if (ok) {
+                val rows = json.optJSONArray("items") ?: JSONArray()
+                (0 until rows.length()).mapNotNull { i ->
+                    rows.optJSONObject(i)?.let { obj -> reelQueueItemFromMap(obj.optString("id")) { key -> obj.opt(key) } }
+                }
+            } else {
+                // Old Worker / unreachable: read the queue straight from Firestore
+                // (rules allow staff('posts') read).
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        Tasks.await(
+                            FirebaseFirestore.getInstance().collection("reel_import_queue").limit(200).get()
+                        ).documents.map { doc -> reelQueueItemFromMap(doc.id) { key -> doc.get(key) } }
+                            .sortedByDescending { it.createdAt }
+                    }.getOrDefault(emptyList())
+                }
+            }
+            _adminReelImportState.value = _adminReelImportState.value.copy(queue = items, queueLoading = false)
+        }
+    }
+
+    /** Approve a pending submission, or publish a queued item right now. */
+    fun publishReelQueueItem(item: ReelQueueItem, category: String? = null, postEverywhere: Boolean? = null) {
+        if (!staffCan("posts")) return
+        viewModelScope.launch {
+            val payload = JSONObject().put("id", item.id)
+            if (category != null) payload.put("category", category.take(40))
+            if (postEverywhere != null) payload.put("postEverywhere", postEverywhere)
+            val (ok, json) = workerPostAwait("/admin/reels/queue/publish-now", payload)
+            if (!ok && isOutdatedWorkerAnswer(json)) {
+                publishReelQueueItemInApp(item, category, postEverywhere)
+            } else if (!ok) {
+                _adminReelImportState.value = _adminReelImportState.value.copy(
+                    message = "Publish failed: ${json.optString("error", "Worker request failed")}"
+                )
+            }
+            loadReelQueue()
+            loadPosts()
+        }
+    }
+
+    private suspend fun publishReelQueueItemInApp(item: ReelQueueItem, category: String?, postEverywhere: Boolean?) {
+        val me = getCurrentUserOrFallback() ?: return
+        val merged = item.copy(
+            category = category ?: item.category,
+            postEverywhere = postEverywhere ?: item.postEverywhere
+        )
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val db = FirebaseFirestore.getInstance()
+                val postRef = db.collection("posts").document(merged.id)
+                if (!Tasks.await(postRef.get()).exists()) {
+                    Tasks.await(postRef.set(reelPostMap(merged, me, System.currentTimeMillis())))
+                }
+                Tasks.await(
+                    db.collection("reel_import_queue").document(merged.id).update(
+                        mapOf(
+                            "status" to "published", "publishedAt" to System.currentTimeMillis(),
+                            "updatedAt" to System.currentTimeMillis(), "category" to merged.category,
+                            "postEverywhere" to merged.postEverywhere
+                        )
+                    )
+                )
             }
         }
     }
 
-    private fun sha256(value: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+    fun rejectReelQueueItem(item: ReelQueueItem) {
+        if (!staffCan("posts")) return
+        viewModelScope.launch {
+            val (ok, json) = workerPostAwait("/admin/reels/queue/reject", JSONObject().put("id", item.id))
+            if (!ok && isOutdatedWorkerAnswer(json)) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        Tasks.await(
+                            FirebaseFirestore.getInstance().collection("reel_import_queue").document(item.id)
+                                .update(mapOf("status" to "rejected", "updatedAt" to System.currentTimeMillis()))
+                        )
+                    }
+                }
+            } else if (!ok) {
+                _adminReelImportState.value = _adminReelImportState.value.copy(
+                    message = "Reject failed: ${json.optString("error", "Worker request failed")}"
+                )
+            }
+            loadReelQueue()
+        }
+    }
 
-    private fun commitImportedAdminReels(records: List<Pair<String, Map<String, Any?>>>, index: Int, skipped: Int, failed: Int, failureSummary: String = "") {
-        if (index >= records.size) {
-            val suffix = failureSummary.takeIf { it.isNotBlank() }?.let { " Issues: $it" }.orEmpty()
-            _adminReelImportState.value = _adminReelImportState.value.copy(importing = false, imported = records.size, skipped = skipped, failed = failed, message = "Imported ${records.size} Reel link(s).$suffix" )
-            loadPosts()
+    /** Any user: suggest a YouTube/TikTok/Vimeo/Dailymotion link for Reels approval. */
+    fun submitReelLink(rawUrl: String, onResult: (Boolean, String) -> Unit) {
+        val url = ReelLinks.extractUrls(rawUrl).firstOrNull() ?: rawUrl.trim()
+        if (ReelLinks.parse(url) == null) {
+            onResult(false, "That is not a supported YouTube/TikTok/Vimeo/Dailymotion link.")
             return
         }
-        val end = minOf(index + 450, records.size)
-        val batch = FirebaseFirestore.getInstance().batch()
-        records.subList(index, end).forEach { (id, data) ->
-            batch.set(FirebaseFirestore.getInstance().collection("posts").document(id), data, SetOptions.merge())
+        viewModelScope.launch {
+            val (ok, json) = workerPostAwait("/reels/submit", JSONObject().put("url", url))
+            when {
+                ok && json.optString("status") == "duplicate" ->
+                    onResult(true, "Already in the Reels library or waiting for review.")
+                ok -> onResult(true, "Sent for approval — the admin will review it.")
+                isOutdatedWorkerAnswer(json) -> submitReelLinkInApp(url, onResult)
+                else -> onResult(false, json.optString("error", "Submit failed. Try again."))
+            }
         }
-        batch.commit().addOnSuccessListener {
-            _adminReelImportState.value = _adminReelImportState.value.copy(imported = end, message = "Saved $end/${records.size} Reel link(s)…")
-            commitImportedAdminReels(records, end, skipped, failed, failureSummary)
-        }.addOnFailureListener { error ->
-            _adminReelImportState.value = _adminReelImportState.value.copy(importing = false, skipped = skipped, failed = failed + (end - index), message = "Import failed: ${error.localizedMessage ?: "database error"}")
+    }
+
+    /** Old-Worker fallback: write the pending_review queue doc directly (rules-limited). */
+    private suspend fun submitReelLinkInApp(url: String, onResult: (Boolean, String) -> Unit) {
+        val me = getCurrentUserOrFallback() ?: return onResult(false, "Not signed in.")
+        val outcome = withContext(Dispatchers.IO) {
+            runCatching {
+                val db = FirebaseFirestore.getInstance()
+                val mine = Tasks.await(
+                    db.collection("reel_import_queue").whereEqualTo("submittedBy", me.uid).limit(50).get()
+                ).documents
+                val dayAgo = System.currentTimeMillis() - 86_400_000L
+                if (mine.count { (it.getLong("createdAt") ?: 0L) >= dayAgo } >= 10) {
+                    return@runCatching false to "Daily limit reached (10 submissions). Try again tomorrow."
+                }
+                val item = buildReelQueueItemClient(
+                    url, status = "pending_review", category = "", postEverywhere = false,
+                    importedBy = "", submittedBy = me.uid, submittedByName = me.name, publisher = null
+                ) ?: return@runCatching false to "Could not read that link. Try the full video link."
+                val ref = db.collection("reel_import_queue").document(item.id)
+                if (Tasks.await(ref.get()).exists() ||
+                    Tasks.await(db.collection("posts").document(item.id).get()).exists()
+                ) {
+                    true to "Already in the Reels library or waiting for review."
+                } else {
+                    Tasks.await(ref.set(reelQueueMap(item)))
+                    true to "Sent for approval — the admin will review it."
+                }
+            }.getOrElse { false to (it.localizedMessage ?: "Submit failed. Try again.") }
         }
+        onResult(outcome.first, outcome.second)
     }
 
     fun loadPosts() {
+        if (_postsState.value.isEmpty()) _postsLoading.value = true
         // First paint comes from Room; Firestore then refreshes the live head page.
         viewModelScope.launch {
             try {
                 cacheDao.getAllPosts().firstOrNull()?.let { cached ->
                     if (_postsState.value.isEmpty()) {
-                        _postsState.value = cached.map { it.toPost() }.filterNot { it.isAdminReel }
+                        _postsState.value = cached.map { it.toPost() }.filterNot { it.id.startsWith("reel_") }
                     }
                 }
             } catch (e: Exception) {
@@ -5573,6 +6072,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             .limit(postsPageSize.toLong())
             .addSnapshotListener { snapshot, error ->
                 if (generation != postsPageGeneration) return@addSnapshotListener
+                _postsLoading.value = false
                 if (error != null) {
                     Log.e("FIRESTORE_POSTS", "Load failed: ${error.message}")
                     return@addSnapshotListener
@@ -5673,10 +6173,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     entry.key.toString() to ((entry.value as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value.toString() } ?: emptyMap())
                 } ?: emptyMap(),
                 sourceUrl = doc.getString("sourceUrl") ?: "",
-                embedHtml = doc.getString("embedHtml") ?: "",
+                // Legacy embedHtml is deliberately never read/rendered (v6.5 allowlist).
+                embedHtml = "",
                 providerName = doc.getString("providerName") ?: "",
                 thumbnailUrl = doc.getString("thumbnailUrl") ?: "",
                 isAdminReel = doc.getBoolean("isAdminReel") ?: false,
+                provider = doc.getString("provider") ?: "",
+                providerVideoId = doc.getString("providerVideoId") ?: "",
+                embedUrl = doc.getString("embedUrl") ?: "",
+                authorName = doc.getString("authorName") ?: "",
+                authorUrl = doc.getString("authorUrl") ?: "",
+                category = doc.getString("category") ?: "",
+                submittedBy = doc.getString("submittedBy") ?: "",
                 postEverywhere = doc.getBoolean("postEverywhere") ?: true,
                 autoGenerated = doc.getBoolean("autoGenerated") ?: false,
                 autoPostType = doc.getString("autoPostType") ?: ""
@@ -5686,7 +6194,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 viewModelScope.launch(Dispatchers.IO) { cacheDao.deletePost(post.id) }
                 doc.reference.delete()
                 null
-            } else if (post.isAdminReel || post.senderId in myBlocked || (post.isPrivate && post.senderId != currentUid)) {
+            } else if (post.senderId in myBlocked || (post.isPrivate && post.senderId != currentUid)) {
                 null
             } else post
         } catch (e: Exception) {
@@ -5903,7 +6411,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         groupsListener?.remove()
         val groupsUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         groupsListener = FirebaseFirestore.getInstance().collection("groups")
-            .whereArrayContains("members", groupsUid)
+            .whereArrayContains("members", groupsUid).limit(200)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e("FIRESTORE_GROUPS", "Load groups failed: ${error.message}")
@@ -6357,6 +6865,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun listenChatBackgrounds() {
         chatBackgroundsListener?.remove()
         chatBackgroundsListener = FirebaseFirestore.getInstance().collection("chatBackgrounds")
+            .orderBy("createdAt", Query.Direction.DESCENDING).limit(200)
             .addSnapshotListener { snapshot, error ->
                 if (error != null || snapshot == null) return@addSnapshotListener
                 _chatBackgroundImages.value = snapshot.documents.mapNotNull { doc ->
@@ -6522,54 +7031,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        postsHeadListener?.remove()
-        postsHeadListener = null
-        postsPageGeneration++
-        noteListeners.values.forEach { it.remove() }
-        noteListeners.clear()
-        _friendNotesState.value = emptyMap()
-        stopTypingLoop()
-        val database = runCatching { getDatabaseInstance() }.getOrNull()
-        val currentUid = FirebaseAuth.getInstance().currentUser?.uid
-        val chatId = activeChatId
-
-        stopListeningToTyping()
-        stopListeningToVoiceRecording()
-        stopListeningToUpload()
-        stopListeningToGroupVoice()
-        activeChatListener?.let { listener -> (activeChatQuery ?: database?.getReference("chats")?.child(chatId ?: "")?.child("messages"))?.removeEventListener(listener) }
-        activeReceiptListener?.let { listener -> if (database != null && chatId != null && currentUid != null) database.getReference("delivery_receipts").child(currentUid).child(chatId).removeEventListener(listener) }
-        activeChatThemeListener?.let { listener -> if (database != null && chatId != null) database.getReference("chat_settings").child(chatId).child("theme").removeEventListener(listener) }
-        activeQuickReactionListener?.let { (ref, l) -> ref.removeEventListener(l) }; activeQuickReactionListener = null
-        activeReactionsListener?.let { (ref, l) -> ref.removeEventListener(l) }; activeReactionsListener = null
-        globalNotificationListener?.let { listener -> if (database != null && currentUid != null) database.getReference("notifications").child(currentUid).removeEventListener(listener) }
-        flagshipRtdbListener?.let { listener -> flagshipRtdbRef?.removeEventListener(listener) }
-        allUsersListener?.remove(); allUsersListener = null
-        storiesListener?.remove(); storiesListener = null
-        groupsListener?.remove(); groupsListener = null
-        groupMessagesListener?.remove(); groupMessagesListener = null; groupMessagesGroupId = null
-        unreadCountsListener?.let { (ref, l) -> ref.removeEventListener(l) }; unreadCountsListener = null
-        globalConfigListener?.let { (ref, l) -> ref.removeEventListener(l) }; globalConfigListener = null
-        connectedListener?.let { (ref, l) -> ref.removeEventListener(l) }; connectedListener = null
-        presenceListener?.let { presenceRef?.removeEventListener(it) }; presenceListener = null; presenceRef = null
-        presenceTicker?.cancel(); presenceTicker = null
-        storageConfigListener?.remove(); storageConfigListener = null
-
-        activityNotificationListener?.remove()
-        currentUserProfileListener?.remove()
-        flagshipListener?.remove()
-        chatBackgroundsListener?.remove()
-        soundConfigListener?.remove()
-        profileViewsListener?.let { listener -> profileViewsRef?.removeEventListener(listener) }
-        featureRequestListener?.remove()
-        premiumRequestListener?.remove()
-        friendRequestListener?.remove()
-        sentFriendRequestListener?.remove()
-        messageRequestListener?.remove()
-        sentMessageRequestListener?.remove()
-        notificationCacheJob?.cancel()
-        conversationIdsJob?.cancel()
-
+        stopAllSessionListeners(final = true)
         networkCallback?.let { callback ->
             val connectivity = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (connectivity != null) runCatching { connectivity.unregisterNetworkCallback(callback) }
@@ -6577,14 +7039,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         networkCallback = null
         super.onCleared()
     }
-
     fun getLastMessageFlow(otherUserUid: String): Flow<Message?> {
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: return flowOf(null)
         val sorted = listOf(currentUid, otherUserUid).sorted()
         val chatId = "${sorted[0]}_${sorted[1]}"
-        return cacheDao.getMessagesForChat(chatId).map { cachedList ->
-            cachedList.lastOrNull()?.toMessage()
-        }
+        return cacheDao.getLastMessageForChat(chatId).map { it?.toMessage() }
     }
 }
 

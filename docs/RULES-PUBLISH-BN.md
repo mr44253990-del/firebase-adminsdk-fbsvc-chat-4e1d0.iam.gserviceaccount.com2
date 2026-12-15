@@ -532,3 +532,44 @@ service cloud.firestore {
 | A | RTDB message-এ senderId=B | ❌ deny |
 | A | B-এর message edit/delete | ❌ deny |
 | Admin (verified) | users list, premium, broadcast | ✅ allow |
+
+---
+
+## v6.5.0 — Link Import + Reels (Worker API 57)
+
+YouTube/TikTok (+Vimeo/Dailymotion) লিংক import, drip queue আর user submission
+চালু করতে এই ক্রমে করো:
+
+### ধাপ ১ — Worker update (সবার আগে)
+Admin → Server health → **Update Worker**। যাচাই: "API v57" দেখা উচিত।
+Worker update না করলেও Admin import app-এর ভেতর দিয়ে (in-app fallback)
+চলবে, কিন্তু queue/drip/user-submit server-side হবে না — Admin screen-এ
+কোন path ব্যবহার হলো তা দেখাবে।
+
+### ধাপ ২ — Cloudflare Cron Trigger চালু করো (drip-এর জন্য জরুরি)
+Cloudflare Dashboard → Workers & Pages → `convo-chat-companion` →
+Settings → Triggers → Cron Triggers → Add → `*/15 * * * *`।
+⚠️ Cron trigger না দিলে drip queue-র item নিজে নিজে publish হবে না
+(Admin থেকে "Publish now" দিলে হবে)। Repo-তে কোনো cron config নেই,
+এটা dashboard থেকেই দিতে হয়।
+
+### ধাপ ৩ — Firestore rules publish করো
+Firebase Console → Firestore Database → Rules → repo-র `firestore.rules`
+paste করে **Publish**। v6.5-এ যা বদলালো:
+- নতুন `reel_import_queue` collection: staff('posts') সব পড়তে/বদলাতে পারে;
+  সাধারণ user শুধু নিজের `pending_review` submission তৈরি করতে পারে
+  (limited fields), অন্যেরটা পড়তে পারে না।
+- `posts` create/update শক্ত করা হয়েছে: admin/staff('posts') ছাড়া কেউ
+  `isAdminReel` / `embedUrl` / `provider` / `providerVideoId` বসাতে পারবে না।
+  পুরনো app-এর normal post-এ এসব field খালি থাকে, তাই পুরনো app ভাঙবে না।
+
+### ধাপ ৪ — যাচাই
+- [ ] Admin → Reels & TikTok → Admin Reels Library দেখা যাচ্ছে
+- [ ] ২-৩টা TikTok/YouTube লিংক import → Reels tab-এ play হচ্ছে (muted, tap-এ sound)
+- [ ] একই লিংক আবার import → "duplicate", like/comment মুছে যায়নি
+- [ ] Drip দিয়ে import → queue-তে "Queued", cron-এর পর publish
+- [ ] অন্য account থেকে Reels → link icon → submit → Admin-এ Pending-এ এসেছে,
+      Approve করলে Reels-এ দেখাচ্ছে
+- [ ] Imported reel home feed-এ নেই (Post Everywhere off থাকলে)
+
+পুরনো app (≤6.4) imported reel দেখতেই পাবে না — এটা ইচ্ছাকৃত, কোনো crash নেই।

@@ -1168,6 +1168,13 @@ fun AdminControlCenterScreen(
                                 }
                             }, modifier = Modifier.fillMaxWidth()) { Icon(Icons.Default.Save, null); Spacer(Modifier.width(7.dp)); Text("Save Reels experience") }
                         }
+                        AdminPanelCard(
+                            "Admin Reels Library — লিংক Import",
+                            "Paste YouTube/TikTok links, drip-publish, approve user submissions",
+                            Icons.Outlined.Link
+                        ) {
+                            AdminReelsImportScreen(viewModel, embedded = true)
+                        }
                     }
                     "storage" -> {
                         AdminPanelCard("Unified app storage", "Route all new app uploads through the configured storage provider", Icons.Outlined.CloudUpload) {

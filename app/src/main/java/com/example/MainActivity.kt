@@ -137,6 +137,14 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // PiP is per-activity but CallPipState is global: if the incoming-call activity
+        // entered PiP and the user returns here via the notification, clear the stale
+        // flag so the call screen shows its controls instead of PiP content.
+        com.example.call.CallPipState.syncWithHost(this)
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         com.example.call.CallPipState.set(isInPictureInPictureMode)
@@ -175,6 +183,8 @@ class MainActivity : FragmentActivity() {
     private val viewModel: ChatViewModel by viewModels()
     private val pendingChatSenderId = MutableStateFlow<String?>(null)
     private val pendingPostId = MutableStateFlow<String?>(null)
+    private val pendingReelId = MutableStateFlow<String?>(null)
+    private val pendingGroupLinkId = MutableStateFlow<String?>(null)
     private val incomingShare = MutableStateFlow<IncomingSharePayload?>(null)
     private val pendingProfileUid = MutableStateFlow<String?>(null)
     private val pendingGroupRoomId = MutableStateFlow<String?>(null)
@@ -261,17 +271,33 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    /**
+     * Queues a deep link for the appReady gate below. Handles both shapes:
+     * https://…workers.dev/{post|reel|group}/{id} (verified App Links) and
+     * convochat://{post|reel|group}/{id}, plus /profile?uid= and pair codes.
+     * A pending link is only overwritten when this intent actually carries one —
+     * a plain launcher/notification intent must not erase a queued link.
+     */
     private fun captureDeepLink(intent: Intent?) {
-        val data = intent?.data
-        pendingPostId.value = data?.takeIf { it.host == "post" || it.path?.startsWith("/post/") == true }?.pathSegments?.lastOrNull()
-        pendingProfileUid.value = data?.takeIf { uri ->
+        val data = intent?.data ?: return
+        val host = data.host?.lowercase()
+        val segments = data.pathSegments.filter { it.isNotBlank() }
+        fun idAfter(kind: String): String? = when {
+            host == kind -> segments.lastOrNull()
+            segments.firstOrNull()?.equals(kind, true) == true -> segments.getOrNull(1)
+            else -> null
+        }?.takeIf { it.isNotBlank() }
+        idAfter("post")?.let { pendingPostId.value = it }
+        idAfter("reel")?.let { pendingReelId.value = it }
+        idAfter("group")?.let { pendingGroupLinkId.value = it }
+        data.takeIf { uri ->
             (uri.scheme.equals("convochat", true) && uri.host.equals("profile", true)) ||
                 (uri.pathSegments.any { it.equals("profile", true) } && uri.getQueryParameter("uid") != null)
-        }?.getQueryParameter("uid")?.takeIf { it.isNotBlank() }
+        }?.getQueryParameter("uid")?.takeIf { it.isNotBlank() }?.let { pendingProfileUid.value = it }
         // QR login: convochat://pair?code=XXXXXXXXXX  → open the device-login flow.
-        pendingPairCode.value = data?.takeIf { uri ->
+        data.takeIf { uri ->
             uri.scheme.equals("convochat", true) && uri.host.equals("pair", true)
-        }?.getQueryParameter("code")?.takeIf { it.isNotBlank() }
+        }?.getQueryParameter("code")?.takeIf { it.isNotBlank() }?.let { pendingPairCode.value = it }
     }
 
     private fun captureActiveGroupCall(intent: Intent?) {
@@ -373,6 +399,8 @@ class MainActivity : FragmentActivity() {
                 val openCallRequest by pendingOpenCall.collectAsState()
                 val pendingSenderId by pendingChatSenderId.collectAsState()
                 val linkedPostId by pendingPostId.collectAsState()
+                val linkedReelId by pendingReelId.collectAsState()
+                val linkedGroupId by pendingGroupLinkId.collectAsState()
                 val sharedContent by incomingShare.collectAsState()
                 val linkedProfileUid by pendingProfileUid.collectAsState()
                 val activeGroupRoomId by pendingGroupRoomId.collectAsState()
@@ -506,10 +534,77 @@ class MainActivity : FragmentActivity() {
                         }
                     }
                 }
-                LaunchedEffect(linkedPostId, knownPosts, appReady) {
+                LaunchedEffect(linkedPostId, appReady) {
                     val id = linkedPostId ?: return@LaunchedEffect
                     if (!appReady) return@LaunchedEffect
-                    knownPosts.find { it.id == id }?.let { post -> linkedPost = post; navController.navigate("post_detail") { launchSingleTop = true }; pendingPostId.value = null }
+                    pendingPostId.value = null
+                    val cached = knownPosts.find { it.id == id }
+                    if (cached != null) {
+                        linkedPost = cached
+                        navController.navigate("post_detail") { launchSingleTop = true }
+                    } else {
+                        // Not in the feed cache (old post, cold start): fetch by id.
+                        viewModel.loadPostById(id) { post ->
+                            if (post != null) {
+                                linkedPost = post
+                                navController.navigate("post_detail") { launchSingleTop = true }
+                            } else {
+                                Toast.makeText(this@MainActivity, "Post not found or private", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+                LaunchedEffect(linkedReelId, appReady) {
+                    val id = linkedReelId ?: return@LaunchedEffect
+                    if (!appReady) return@LaunchedEffect
+                    pendingReelId.value = null
+                    val cached = knownPosts.find { it.id == id }
+                    if (cached != null && designConfig.reelsEnabled) {
+                        // Reels tab can start at this post.
+                        viewModel.openReel(id)
+                        if (navController.currentBackStackEntry?.destination?.route != "home") {
+                            navController.navigate("home") { launchSingleTop = true }
+                        }
+                    } else {
+                        // The reels feed only plays posts already in the feed cache,
+                        // so a fetched reel opens in post detail instead.
+                        viewModel.loadPostById(id) { post ->
+                            if (post != null) {
+                                linkedPost = post
+                                navController.navigate("post_detail") { launchSingleTop = true }
+                            } else {
+                                Toast.makeText(this@MainActivity, "Reel not found or private", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+                LaunchedEffect(linkedGroupId, appReady) {
+                    val id = linkedGroupId ?: return@LaunchedEffect
+                    if (!appReady) return@LaunchedEffect
+                    pendingGroupLinkId.value = null
+                    val myUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                    val openGroup: (com.example.data.Group) -> Unit = { group ->
+                        if (myUid.isNotBlank() && myUid in group.members) {
+                            viewModel.selectGroup(group)
+                            navController.navigate("group_chat") { launchSingleTop = true }
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "You're not a member of ${group.name.ifBlank { "this group" }} yet — ask a member to add you",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            viewModel.setCurrentTab(2)
+                            if (navController.currentBackStackEntry?.destination?.route != "home") {
+                                navController.navigate("home") { launchSingleTop = true }
+                            }
+                        }
+                    }
+                    val cached = knownGroups.find { it.id == id }
+                    if (cached != null) openGroup(cached)
+                    else viewModel.loadGroupById(id) { group ->
+                        if (group != null) openGroup(group)
+                        else Toast.makeText(this@MainActivity, "Group not found", Toast.LENGTH_LONG).show()
+                    }
                 }
                 LaunchedEffect(linkedProfileUid, appReady) {
                     if (!appReady) return@LaunchedEffect

@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.Post
@@ -83,20 +84,36 @@ fun AnnouncementBanner(modifier: Modifier = Modifier) {
     val visible = a != null && a.active && a.title.isNotBlank() && (a.expiresAt == 0L || a.expiresAt > System.currentTimeMillis()) && a.id != dismissedId
     AnimatedVisibility(visible, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut(), modifier = modifier) {
         if (a != null) {
+            // v6.4 dynamic liquid glass surface; the level colour survives as
+            // the icon chip + a thin accent wash so severity still reads fast.
+            val accent = levelColors(a.level).first()
             Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(Brush.horizontalGradient(levelColors(a.level))).padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                Modifier.fillMaxWidth().dynamicLiquidGlass(RoundedCornerShape(20.dp))
+                    .background(Brush.horizontalGradient(listOf(accent.copy(alpha = .16f), Color.Transparent)))
+                    .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(levelIcon(a.level), null, tint = Color.White)
+                Box(
+                    Modifier.size(34.dp).clip(RoundedCornerShape(11.dp))
+                        .background(Brush.linearGradient(levelColors(a.level))),
+                    contentAlignment = Alignment.Center
+                ) { Icon(levelIcon(a.level), null, tint = Color.White, modifier = Modifier.size(18.dp)) }
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(a.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    if (a.body.isNotBlank()) Text(a.body, color = Color.White.copy(alpha = .9f), fontSize = 12.sp)
+                    Text(
+                        a.title, color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                    if (a.body.isNotBlank()) Text(
+                        a.body, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
                 }
                 IconButton(onClick = {
                     dismissedId = a.id
                     context.getSharedPreferences("convo_announce", Context.MODE_PRIVATE).edit().putString("dismissed", a.id).apply()
-                }) { Icon(Icons.Default.Close, "Dismiss", tint = Color.White) }
+                }) { Icon(Icons.Default.Close, "Dismiss", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
     }

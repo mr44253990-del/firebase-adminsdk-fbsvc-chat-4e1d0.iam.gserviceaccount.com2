@@ -95,6 +95,12 @@ class IncomingGroupCallActivity : ComponentActivity() {
         } else finish()
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Re-sync the global PiP flag with this host (see CallPipState.syncWithHost).
+        CallPipState.syncWithHost(this)
+    }
+
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         CallPipState.set(isInPictureInPictureMode)

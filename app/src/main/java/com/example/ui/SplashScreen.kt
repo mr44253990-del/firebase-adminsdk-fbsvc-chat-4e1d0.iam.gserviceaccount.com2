@@ -121,11 +121,13 @@ fun SplashScreen(work: (suspend () -> Unit)? = null, onFinished: () -> Unit) {
         launch { markAlpha.animateTo(1f, tween(260)) }
         launch { markScale.animateTo(1f, spring(dampingRatio = .6f, stiffness = 380f)) }
         launch { delay(120); content.animateTo(1f, tween(520, easing = FastOutSlowInEasing)) }
-        launch { progress.animateTo(if (work == null) 1f else .86f, tween(820, easing = FastOutSlowInEasing)) }
+        launch { progress.animateTo(if (work == null) 1f else .86f, tween(420, easing = FastOutSlowInEasing)) }
         val job = if (work != null) launch { runCatching { work() }; workDone = true } else null
-        delay(1050)
+        // Short brand beat only (~450 ms); the screen then finishes as soon as
+        // the real session/2FA work is done instead of holding a fixed floor.
+        delay(450)
         job?.join()
-        if (work != null) progress.animateTo(1f, tween(240, easing = FastOutSlowInEasing))
+        if (work != null) progress.animateTo(1f, tween(160, easing = FastOutSlowInEasing))
         onFinished()
     }
     val shimmer by rememberInfiniteTransition(label = "splash_bar").animateFloat(0f, 1f, infiniteRepeatable(tween(1300, easing = LinearEasing)), label = "shimmer")

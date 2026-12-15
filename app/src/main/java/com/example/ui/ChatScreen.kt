@@ -137,6 +137,7 @@ fun ChatScreen(
     val notificationSounds by viewModel.notificationSoundsEnabled.collectAsState()
     val privacySettings by PrivacyPreferences.settings.collectAsState()
     val callState by CallEngine.state.collectAsState()
+    var showTopMenu by remember { mutableStateOf(false) }
     var showThemePicker by remember { mutableStateOf(false) }
     var showChatSettings by remember { mutableStateOf(false) }
     var showMessageSearch by remember { mutableStateOf(false) }
@@ -962,7 +963,7 @@ fun ChatScreen(
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clip(RoundedCornerShape(18.dp)).clickable(onClick = onProfile).padding(horizontal = 4.dp, vertical = 2.dp)
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).clickable(onClick = onProfile).padding(horizontal = 4.dp, vertical = 2.dp)
                     ) {
                         Box(contentAlignment = Alignment.BottomEnd) {
                             if (updatedRecipient.profileImageUrl.isNotBlank()) {
@@ -990,7 +991,18 @@ fun ChatScreen(
                                     )
                                 }
                             }
-                            // Glowing indicator
+                            // Presence dot: scheme colour, soft pulse while online
+                            // (static when reduce-motion is on).
+                            val reduceMotion = rememberReduceMotion()
+                            val pulseAlpha = if (updatedRecipient.isOnline && !reduceMotion) {
+                                val pulse = rememberInfiniteTransition(label = "presence_pulse")
+                                val alpha by pulse.animateFloat(
+                                    initialValue = .35f, targetValue = .9f,
+                                    animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse),
+                                    label = "presence_alpha"
+                                )
+                                alpha
+                            } else 1f
                             Box(
                                 modifier = Modifier
                                     .size(12.dp)
@@ -1002,14 +1014,20 @@ fun ChatScreen(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .clip(CircleShape)
-                                        .background(if (updatedRecipient.isOnline) Color(0xFF4CAF50) else Color(0xFF9E9E9E))
+                                        .background(
+                                            when {
+                                                !updatedRecipient.isOnline -> MaterialTheme.colorScheme.outline
+                                                reduceMotion -> MaterialTheme.colorScheme.tertiary
+                                                else -> MaterialTheme.colorScheme.tertiary.copy(alpha = pulseAlpha)
+                                            }
+                                        )
                                 )
                             }
                         }
 
                         Spacer(modifier = Modifier.width(8.dp))
 
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text(
                                 text = ConversationPrefs.version.collectAsState().value.let { ConversationPrefs.nickname(context, recipient.uid) }.ifBlank { updatedRecipient.name },
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
@@ -1021,14 +1039,16 @@ fun ChatScreen(
                                 text = if (isTyping) "typing…" else if (updatedRecipient.isOnline) "Active now" else formatLastSeen(updatedRecipient.lastActive),
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = if (isTyping) FontWeight.Bold else FontWeight.Normal,
-                                color = if (isTyping) MaterialTheme.colorScheme.primary else if (updatedRecipient.isOnline) Color(0xFF4CDB6A) else (barColors?.content?.copy(alpha = .72f) ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f))
+                                color = if (isTyping) MaterialTheme.colorScheme.primary else if (updatedRecipient.isOnline) MaterialTheme.colorScheme.tertiary else (barColors?.content?.copy(alpha = .72f) ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("chat_back_button")) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = barColors?.content ?: MaterialTheme.colorScheme.onSurface)
                     }
                 },
                 actions = {
@@ -1038,6 +1058,7 @@ fun ChatScreen(
                     val callBlocked = requestPending || !conversationAccepted
                     val explainBlocked = { Toast.makeText(context, "${updatedRecipient.name.ifBlank { "This person" }} has not accepted your message request yet. You can call after they accept.", Toast.LENGTH_LONG).show() }
                     ChatCallPill(
+                        tint = barColors?.content,
                         onVideo = {
                             if (callBlocked) { explainBlocked(); return@ChatCallPill }
                             val cameraGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -1050,27 +1071,24 @@ fun ChatScreen(
                             else { pendingCall = true; permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
                         }
                     )
-                    var showTopMenu by remember { mutableStateOf(false) }
-                    Box {
-                        IconButton(onClick = { showTopMenu = true }, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "More")
+                    Spacer(Modifier.width(6.dp))
+                    ChatTopBarOverflow(
+                        expanded = showTopMenu,
+                        onExpandedChange = { showTopMenu = it },
+                        contentDescription = "More",
+                        tint = barColors?.content
+                    ) {
+                        ChatTopBarMenuItem(Icons.Default.Search, tr("Search messages"), tr("Find words in this conversation")) {
+                            showTopMenu = false; showMessageSearch = !showMessageSearch; if (!showMessageSearch) messageSearchQuery = ""
                         }
-                        DropdownMenu(expanded = showTopMenu, onDismissRequest = { showTopMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text(tr("Search messages")) },
-                                leadingIcon = { Icon(Icons.Default.Search, null) },
-                                onClick = { showTopMenu = false; showMessageSearch = !showMessageSearch; if (!showMessageSearch) messageSearchQuery = "" }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(tr("Chat theme")) },
-                                leadingIcon = { ChatThemeOrb(onClick = { showTopMenu = false; showThemePicker = true }, accent = MaterialTheme.colorScheme.primary) },
-                                onClick = { showTopMenu = false; showThemePicker = true }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(tr("Chat settings")) },
-                                leadingIcon = { Icon(Icons.Default.Tune, null) },
-                                onClick = { showTopMenu = false; showChatSettings = true }
-                            )
+                        ChatTopBarMenuItem(tr("Chat theme"), tr("Colours and background for this chat"), onClick = {
+                            showTopMenu = false; showThemePicker = true
+                        }) {
+                            ChatThemeOrb(accent = MaterialTheme.colorScheme.primary)
+                        }
+                        ChatTopBarMenuDivider()
+                        ChatTopBarMenuItem(Icons.Default.Tune, tr("Chat settings"), tr("Nickname, mute, lock and more")) {
+                            showTopMenu = false; showChatSettings = true
                         }
                     }
                 },

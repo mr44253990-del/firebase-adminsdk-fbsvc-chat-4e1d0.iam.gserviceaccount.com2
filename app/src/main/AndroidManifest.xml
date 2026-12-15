@@ -64,6 +64,7 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:resizeableActivity="true"
             android:supportsPictureInPicture="true"
             android:label="@string/app_name"
@@ -72,11 +73,16 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <intent-filter android:autoVerify="false">
+            <!-- Verified App Links: the Worker serves /.well-known/assetlinks.json
+                 with the release signing fingerprint, so these https links open
+                 the app directly instead of the browser. -->
+            <intent-filter android:autoVerify="true">
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="convo-chat-companion.mr4425390.workers.dev" android:pathPrefix="/post/" />
+                <data android:scheme="https" android:host="convo-chat-companion.mr4425390.workers.dev" android:pathPrefix="/reel/" />
+                <data android:scheme="https" android:host="convo-chat-companion.mr4425390.workers.dev" android:pathPrefix="/group/" />
                 <data android:scheme="https" android:host="convo-chat-companion.mr4425390.workers.dev" android:pathPrefix="/profile" />
             </intent-filter>
             <intent-filter>
@@ -90,6 +96,25 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="convochat" android:host="profile" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="convochat" android:host="reel" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="convochat" android:host="group" />
+            </intent-filter>
+            <!-- QR device-login: convochat://pair?code=XXXXXXXXXX -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="convochat" android:host="pair" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />

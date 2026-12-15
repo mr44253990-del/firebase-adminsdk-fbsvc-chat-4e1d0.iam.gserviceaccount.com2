@@ -339,6 +339,7 @@ fun GroupChatScreen(
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
+                            .fillMaxWidth()
                             .clip(RoundedCornerShape(18.dp))
                             .clickable { showMembers = true }
                             .padding(vertical = 2.dp, horizontal = 4.dp)
@@ -356,18 +357,18 @@ fun GroupChatScreen(
                         } else {
                             Box(
                                 modifier = Modifier
-                                    .size(40.dp)
+                                    .size(36.dp)
                                     .clip(CircleShape)
                                     .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(Icons.Default.Group, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Icon(Icons.Default.Group, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                             }
                         }
 
                         Spacer(modifier = Modifier.width(8.dp))
 
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text(
                                 text = group.name,
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
@@ -376,35 +377,49 @@ fun GroupChatScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${group.members.size} Members",
+                                text = "${group.members.size} " + tr("Members"),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = barColors?.content?.copy(alpha = .75f) ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                                color = barColors?.content?.copy(alpha = .75f) ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("group_chat_back_button")) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = barColors?.content ?: MaterialTheme.colorScheme.onSurface)
                     }
                 },
                 actions = {
                     // Two compact call buttons + one menu, so the group name always has room.
-                    ChatCallPill(onVideo = { onGroupCall(true) }, onAudio = { onGroupCall(false) })
-                    Box {
-                        IconButton(onClick = { showGroupMenu = true }, modifier = Modifier.size(40.dp)) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Group menu", tint = barColors?.content ?: MaterialTheme.colorScheme.onSurface)
+                    ChatCallPill(onVideo = { onGroupCall(true) }, onAudio = { onGroupCall(false) }, tint = barColors?.content)
+                    Spacer(Modifier.width(6.dp))
+                    ChatTopBarOverflow(
+                        expanded = showGroupMenu,
+                        onExpandedChange = { showGroupMenu = it },
+                        contentDescription = "Group menu",
+                        tint = barColors?.content
+                    ) {
+                        ChatTopBarMenuItem(Icons.Default.AutoAwesome, tr("Group profile & smart tools"), tr("Profile, polls, files and tools")) {
+                            showGroupMenu = false; showSmartTools = true
                         }
-                        DropdownMenu(expanded = showGroupMenu, onDismissRequest = { showGroupMenu = false }) {
-                            DropdownMenuItem(text = { Text(tr("Group profile & smart tools")) }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showGroupMenu = false; showSmartTools = true })
-                            DropdownMenuItem(text = { Text(tr("Search messages")) }, leadingIcon = { Icon(Icons.Default.Search, null) }, onClick = { showGroupMenu = false; showMessageSearch = !showMessageSearch })
-                            DropdownMenuItem(text = { Text(tr("Add members")) }, leadingIcon = { Icon(Icons.Default.PersonAdd, null) }, onClick = { showGroupMenu = false; showAddMembers = true })
-                            DropdownMenuItem(text = { Text(tr("Members")) }, leadingIcon = { Icon(Icons.Default.Group, null) }, onClick = { showGroupMenu = false; showMembers = true })
+                        ChatTopBarMenuItem(Icons.Default.Search, tr("Search messages"), tr("Find words in this conversation")) {
+                            showGroupMenu = false; showMessageSearch = !showMessageSearch
+                        }
+                        ChatTopBarMenuDivider()
+                        ChatTopBarMenuItem(Icons.Default.PersonAdd, tr("Add members"), tr("Invite people to this group")) {
+                            showGroupMenu = false; showAddMembers = true
+                        }
+                        ChatTopBarMenuItem(Icons.Default.Group, tr("Members"), tr("See everyone in this group")) {
+                            showGroupMenu = false; showMembers = true
                         }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = barColors?.container ?: MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                    containerColor = barColors?.container ?: MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                    navigationIconContentColor = barColors?.content ?: MaterialTheme.colorScheme.onSurface,
+                    actionIconContentColor = barColors?.content ?: MaterialTheme.colorScheme.onSurfaceVariant
                 ),
                 modifier = Modifier.border(0.dp, Color.Transparent) // clean glass look
             )

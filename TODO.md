@@ -4,6 +4,50 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AC. Version 6.5.0 — Link Reels + drawer + call fixes (2026-12-15)
+
+Research: `docs/RESEARCH-2026-12-15-V65.md` (4-agent audit). Worker API 57.
+
+**Link import:** Admin → Reels & TikTok → Admin Reels Library (was orphaned +
+hard-disabled + parser-dropped). YouTube/TikTok/Vimeo/Dailymotion canonicalized
+to provider+videoId, deterministic doc id = dedupe, embed URL built client-side
+from allowlist (raw embedHtml never stored/rendered), create-only publish so
+re-import cannot wipe engagement. Worker: bulk validate/oEmbed, queue +
+drip-publish via scheduled(), user submit + admin approve, rate limit.
+Client fallback import if old Worker deployed. 🔧 Rakib: update Worker,
+enable Cloudflare Cron Trigger `*/15 * * * *`, publish firestore.rules
+(order in docs/RULES-PUBLISH-BN.md).
+
+**Reels UI:** embed reels (active page only loads WebView, muted autoplay,
+tap for sound), rail like-pop/comment/save/share-with-deep-link/overflow,
+creator attribution, submit-link entry + share-to-Convo "Submit to Reels".
+
+**Drawer:** avatar tap opens right slide glass panel (reference look):
+Premium gold card, menu rows + Messages unread badge, Dark toggle +
+EN/বাংলা, drag-to-close, spring, scrim (no backdrop blur — HOT 40 GPU).
+Chat/group top bars unified flat-glass call pill + overflow menu.
+
+**Deep links:** autoVerify App Links + Worker assetlinks.json (release
+fingerprint from CI), /reel/ /group/ landing + in-app handling, post
+fetch-by-id, singleTop, pair filter, colourful Worker landing pages.
+📱 Verify on phone after Worker deploy.
+
+**Call fixes:** PiP-state trap that hid all controls on return (host-scoped
+PiP + ON_RESUME reset + always-visible End pill); TextureView renderer so
+self-preview corners clip; tap preview swaps big/small; 12 distinct filters
+with failure surfacing + screen-share bypass; lock-screen caller privacy.
+Full-screen incoming without overlay permission is correct Android
+behaviour (USE_FULL_SCREEN_INTENT), unchanged.
+
+**Performance:** splash 1050->450ms, chat-row LIMIT 1 last message,
+stopAllSessionListeners on logout/account switch, listener limits,
+presence tick 15s, @Immutable models, skeleton loading, glass banner on
+feed+chats, login reduce-motion/keyboard pause, metered reels preload skip.
+Deferred: directory/presence scoping (device-test round), comments array
+scale, Firestore TTL (console).
+
+📱 NOT tested on a real phone yet.
+
 ## AB. Version 6.4.0 "Liquid Glass" — design round (2026-12-15)
 
 Research + agent discussion: `docs/DESIGN-2026-12-15.md`. Custom skill saved at

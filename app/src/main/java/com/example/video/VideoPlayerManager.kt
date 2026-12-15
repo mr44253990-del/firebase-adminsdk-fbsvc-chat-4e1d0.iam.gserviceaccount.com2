@@ -77,6 +77,13 @@ object VideoPlayerManager {
     }
 
     fun preload(context: Context, urls: List<String>) {
+        // Speculative downloads only on unmetered links; the visible reel still
+        // streams normally on mobile data, we just do not pre-fetch the next ones.
+        val metered = runCatching {
+            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .isActiveNetworkMetered
+        }.getOrDefault(false)
+        if (metered) return
         ensure(context)
         urls.filter { it.startsWith("http") }.distinct().forEach { url ->
             if (!preloading.add(url)) return@forEach

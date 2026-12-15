@@ -90,7 +90,7 @@ object AppPolls {
 
     fun listen(activeOnly: Boolean, onChange: (List<AppPoll>) -> Unit): ListenerRegistration {
         val base = db.collection("polls")
-        val query = if (activeOnly) base.whereEqualTo("active", true) else base.limit(60)
+        val query = if (activeOnly) base.whereEqualTo("active", true).limit(100) else base.limit(60)
         return query.addSnapshotListener { snap, _ ->
             val list = snap?.documents.orEmpty().map { parse(it.id, it.data.orEmpty()) }.sortedByDescending { it.createdAt }
             onChange(list)

@@ -69,8 +69,10 @@ object CallEngine {
     private var startedAsVideoCall = false
     private var videoCapturer: VideoCapturer? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
-    private var localRenderer: SurfaceViewRenderer? = null
-    private var remoteRenderer: SurfaceViewRenderer? = null
+    // Plain VideoSinks: small/rounded tiles are TextureVideoRenderers (they clip to their
+    // frame), the PiP window still uses a SurfaceViewRenderer.
+    private var localRenderer: VideoSink? = null
+    private var remoteRenderer: VideoSink? = null
     private var ringbackTone: ToneGenerator? = null
     private var proximityWakeLock: PowerManager.WakeLock? = null
     private var callCpuWakeLock: PowerManager.WakeLock? = null
@@ -107,7 +109,9 @@ object CallEngine {
         val me = FirebaseAuth.getInstance().currentUser?.uid ?: return fail("Please sign in again")
         val callId = UUID.randomUUID().toString()
         startedAsVideoCall = video
-        _state.value = CallState(callId, remoteUid, remoteName, remoteImage, "outgoing", "connecting", video = video)
+        // Keep a filter picked before the peer exists (or left from the last call screen);
+        // createPeer applies it instead of resetting to Normal.
+        _state.value = CallState(callId, remoteUid, remoteName, remoteImage, "outgoing", "connecting", video = video, filter = _state.value.filter)
         fetchIceServers { servers, error ->
             if (error != null) return@fetchIceServers fail(error)
             if (!createPeer(servers, callId, me, true)) return@fetchIceServers
@@ -137,7 +141,7 @@ object CallEngine {
     fun acceptIncoming(context: Context, callId: String, callerUid: String, callerName: String, callerImage: String, video: Boolean = false) {
         if (!initialize(context)) return
         val me = FirebaseAuth.getInstance().currentUser?.uid ?: return fail("Please sign in again")
-        _state.value = CallState(callId, callerUid, callerName, callerImage, "incoming", "connecting", video = video)
+        _state.value = CallState(callId, callerUid, callerName, callerImage, "incoming", "connecting", video = video, filter = _state.value.filter)
         val ref = FirebaseDatabase.getInstance().getReference("calls").child(callId)
         callRef = ref
         ref.get().addOnSuccessListener { snapshot ->
@@ -198,7 +202,16 @@ object CallEngine {
         _state.value = _state.value.copy(muted = muted)
     }
 
-    private val filterProcessor = CallFilterProcessor()
+    private val filterProcessor = CallFilterProcessor().apply {
+        // Processing kept failing: the processor already turned itself off; clear the UI
+        // selection and tell the user instead of silently showing an unfiltered picture.
+        onFailure = { failed, _ ->
+            mainHandler.post {
+                if (_state.value.filter == failed) _state.value = _state.value.copy(filter = CallFilter.NONE)
+                notice("The ${failed.label} filter isn't working on this phone, so it was turned off")
+            }
+        }
+    }
     private val audioRouteExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
 
     fun switchCamera() {
@@ -208,7 +221,7 @@ object CallEngine {
                 override fun onCameraSwitchDone(isFrontCamera: Boolean) {
                     mainHandler.post {
                         // Only the selfie camera is mirrored; the back camera shows the real world as-is.
-                        localRenderer?.setMirror(isFrontCamera)
+                        localRenderer?.setCallMirror(isFrontCamera)
                         _state.value = _state.value.copy(frontCamera = isFrontCamera, torchOn = false, screenFlash = false)
                     }
                 }
@@ -282,7 +295,7 @@ object CallEngine {
         callRef?.child(if (outgoing) "callerVideoOn" else "calleeVideoOn")?.setValue(true)
         callRef?.child(if (outgoing) "callerCameraOff" else "calleeCameraOff")?.setValue(false)
         appContext?.let { runCatching { CallForegroundService.start(it, st.callId, st.remoteName, true) } }
-        mainHandler.post { localRenderer?.setMirror(true) }
+        mainHandler.post { localRenderer?.setCallMirror(true) }
         autoSpeakerForVideo()
         updateProximityLock()
         return true
@@ -345,15 +358,18 @@ object CallEngine {
             val width = (metrics.widthPixels * scale).toInt().coerceAtLeast(360) / 2 * 2
             val height = (metrics.heightPixels * scale).toInt().coerceAtLeast(640) / 2 * 2
             screenCapturer.initialize(surfaceTextureHelper, context, source.capturerObserver)
+            // The shared screen must stay true to life: bypass the camera filter while
+            // sharing (the chosen filter is kept and resumes with the camera).
+            filterProcessor.bypass = true
             screenCapturer.startCapture(width, height, 15)
             videoCapturer = screenCapturer
-            localRenderer?.setMirror(false)
+            localRenderer?.setCallMirror(false)
             localVideoTrack?.setEnabled(true)
             _state.value = _state.value.copy(video = true, screenSharing = true, cameraOff = false)
             callRef?.child(if (_state.value.direction == "outgoing") "callerCameraOff" else "calleeCameraOff")?.setValue(false)
             callRef?.child(if (_state.value.direction == "outgoing") "callerScreenSharing" else "calleeScreenSharing")?.setValue(true)
             true
-        }.onFailure { Log.e("CALL_ENGINE", "Screen share failed", it) }.getOrDefault(false)
+        }.onFailure { filterProcessor.bypass = false; Log.e("CALL_ENGINE", "Screen share failed", it) }.getOrDefault(false)
     }
 
     private fun notice(message: String) {
@@ -385,6 +401,7 @@ object CallEngine {
     fun stopScreenShare(): Boolean {
         val context = appContext ?: return false
         val source = videoSource ?: return false
+        filterProcessor.bypass = false
         if (!_state.value.screenSharing) return true
         return runCatching {
             runCatching { videoCapturer?.stopCapture() }
@@ -472,7 +489,8 @@ object CallEngine {
         val context = appContext ?: throw IllegalStateException("Missing call context")
         surfaceTextureHelper = SurfaceTextureHelper.create("Convo ChatVideo", eglBase!!.eglBaseContext)
         videoSource = factory?.createVideoSource(false) ?: throw IllegalStateException("Could not create video source")
-        filterProcessor.filter = CallFilter.NONE
+        filterProcessor.bypass = false
+        filterProcessor.filter = _state.value.filter
         videoSource?.setVideoProcessor(filterProcessor)
         localVideoTrack = factory?.createVideoTrack("firechat_video_$myUid", videoSource)?.also { track ->
             track.setEnabled(false)
@@ -497,24 +515,24 @@ object CallEngine {
         val enumerator: CameraEnumerator = if (Camera2Enumerator.isSupported(context)) Camera2Enumerator(context) else Camera1Enumerator(false)
         val names = enumerator.deviceNames
         names.firstOrNull { enumerator.isFrontFacing(it) }?.let { enumerator.createCapturer(it, null)?.let { capturer ->
-            _state.value = _state.value.copy(frontCamera = true, torchOn = false); localRenderer?.setMirror(true); return capturer
+            _state.value = _state.value.copy(frontCamera = true, torchOn = false); localRenderer?.setCallMirror(true); return capturer
         } }
         names.firstOrNull()?.let { name ->
             val front = enumerator.isFrontFacing(name)
-            _state.value = _state.value.copy(frontCamera = front, torchOn = false); localRenderer?.setMirror(front)
+            _state.value = _state.value.copy(frontCamera = front, torchOn = false); localRenderer?.setCallMirror(front)
             return enumerator.createCapturer(name, null)
         }
         return null
     }
 
-    fun attachLocalRenderer(renderer: SurfaceViewRenderer) {
-        try { localRenderer = renderer; renderer.init(eglBase?.eglBaseContext, null); renderer.setMirror(_state.value.frontCamera && !_state.value.screenSharing); localVideoTrack?.addSink(renderer) } catch (e: Throwable) { Log.w("CALL_ENGINE", "Local renderer unavailable", e) }
+    fun attachLocalRenderer(renderer: VideoSink) {
+        try { localRenderer = renderer; renderer.initCallRenderer(eglBase?.eglBaseContext); renderer.setCallMirror(_state.value.frontCamera && !_state.value.screenSharing); localVideoTrack?.addSink(renderer) } catch (e: Throwable) { Log.w("CALL_ENGINE", "Local renderer unavailable", e) }
     }
-    fun attachRemoteRenderer(renderer: SurfaceViewRenderer) {
-        try { remoteRenderer = renderer; renderer.init(eglBase?.eglBaseContext, null); renderer.setMirror(false); remoteVideoTrack?.addSink(renderer) } catch (e: Throwable) { Log.w("CALL_ENGINE", "Remote renderer unavailable", e) }
+    fun attachRemoteRenderer(renderer: VideoSink) {
+        try { remoteRenderer = renderer; renderer.initCallRenderer(eglBase?.eglBaseContext); renderer.setCallMirror(false); remoteVideoTrack?.addSink(renderer) } catch (e: Throwable) { Log.w("CALL_ENGINE", "Remote renderer unavailable", e) }
     }
-    fun detachRenderer(renderer: SurfaceViewRenderer) {
-        runCatching { localVideoTrack?.removeSink(renderer); remoteVideoTrack?.removeSink(renderer); if (localRenderer === renderer) localRenderer = null; if (remoteRenderer === renderer) remoteRenderer = null; renderer.release() }
+    fun detachRenderer(renderer: VideoSink) {
+        runCatching { localVideoTrack?.removeSink(renderer); remoteVideoTrack?.removeSink(renderer); if (localRenderer === renderer) localRenderer = null; if (remoteRenderer === renderer) remoteRenderer = null; renderer.releaseCallRenderer() }
     }
 
     private fun listenCall(ref: DatabaseReference, isCaller: Boolean) {
@@ -704,6 +722,7 @@ object CallEngine {
         audioTrack?.dispose(); audioTrack = null
         if (wasConnected) vibrateCallEnded()
         startedAsVideoCall = false
+        filterProcessor.bypass = false
         filterProcessor.filter = CallFilter.NONE
         lastPacketsLost = 0L; lastPacketsReceived = 0L
         _state.value = _state.value.copy(status = finalStatus, video = false, cameraOff = false, screenSharing = false, remoteScreenSharing = false, torchOn = false, filter = CallFilter.NONE)

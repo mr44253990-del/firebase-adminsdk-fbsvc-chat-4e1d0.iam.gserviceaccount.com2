@@ -40,7 +40,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.R
 import kotlin.math.roundToInt
-import org.webrtc.SurfaceViewRenderer
 
 /** Network level from WebRTC stats: 3 good, 2 fair, 1 weak, 0 unknown. */
 @Composable
@@ -119,7 +118,7 @@ fun CallMiniOverlay(state: CallState, onExpand: () -> Unit, onEnd: () -> Unit, o
     ) {
         if (state.video && !state.remoteCameraOff) {
             Box(Modifier.size(width = 150.dp, height = 210.dp).background(Color.Black)) {
-                AndroidView(factory = { ctx -> SurfaceViewRenderer(ctx).also(CallEngine::attachRemoteRenderer) }, modifier = Modifier.fillMaxSize(), onRelease = CallEngine::detachRenderer)
+                AndroidView(factory = { ctx -> TextureVideoRenderer(ctx).also { it.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL); CallEngine.attachRemoteRenderer(it) } }, modifier = Modifier.fillMaxSize(), onRelease = CallEngine::detachRenderer)
                 Row(
                     Modifier.align(Alignment.TopStart).padding(8.dp).clip(CircleShape).background(Color.Black.copy(.5f)).padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically

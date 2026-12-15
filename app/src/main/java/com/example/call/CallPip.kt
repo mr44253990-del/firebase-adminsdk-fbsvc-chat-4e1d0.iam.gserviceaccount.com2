@@ -5,7 +5,10 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import android.app.Activity
+import android.os.Build
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,6 +27,9 @@ import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -36,6 +42,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +55,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.webrtc.SurfaceViewRenderer
 
 /**
@@ -59,6 +69,60 @@ object CallPipState {
     private val _inPip = MutableStateFlow(false)
     val inPip: StateFlow<Boolean> = _inPip.asStateFlow()
     fun set(value: Boolean) { _inPip.value = value }
+
+    /** True only when [activity] itself is really in PiP right now (API 26+). */
+    fun hostInPip(activity: Activity?): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity?.isInPictureInPictureMode == true
+
+    /**
+     * Re-sync the global flag with the activity that is actually in front. The flag is
+     * process-wide but PiP is per-activity: when the incoming-call activity enters PiP and
+     * the user then opens the call from the notification, MainActivity (not in PiP) hosts
+     * the call screen while the stale flag still says PiP — the screen rendered PiP content
+     * full-screen with no controls and no hang-up. Every call host calls this onResume.
+     */
+    fun syncWithHost(activity: Activity?) {
+        val actual = hostInPip(activity)
+        if (_inPip.value != actual) _inPip.value = actual
+    }
+}
+
+/**
+ * PiP truth for a call screen: the global flag AND this screen's own host activity really
+ * being in PiP. A stale flag from another activity can never hide the controls again, and
+ * returning to the screen clears the stale flag for everyone else.
+ */
+@Composable
+fun rememberHostInPip(): Boolean {
+    val activity = LocalContext.current as? Activity
+    val global by CallPipState.inPip.collectAsState()
+    var hostPip by remember(activity) { mutableStateOf(CallPipState.hostInPip(activity)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hostPip = CallPipState.hostInPip(activity)
+                if (!hostPip) CallPipState.set(false)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(global, activity) { hostPip = CallPipState.hostInPip(activity) }
+    return global && hostPip
+}
+
+/**
+ * Safety net for PiP content: in a real PiP window the system owns taps (expand/close), so
+ * this click can only fire when the PiP card is wrongly shown full-screen — tapping it then
+ * clears the stuck state and the full call screen with controls comes back.
+ */
+@Composable
+private fun Modifier.clearStuckPipOnTap(): Modifier {
+    val activity = LocalContext.current as? Activity
+    return this.clickable {
+        if (!CallPipState.hostInPip(activity)) CallPipState.set(false)
+    }
 }
 
 private fun formatElapsed(connectedAt: Long): String {
@@ -100,6 +164,7 @@ fun PrivateCallPipContent(state: CallState, accent: Color = Color(0xFF7C6CFF)) {
         } else {
             AudioPipCard(state.remoteName, state.remoteImage, elapsed.ifBlank { state.status.replaceFirstChar { it.uppercase() } }, state.muted, accent)
         }
+        Box(Modifier.fillMaxSize().clearStuckPipOnTap())
     }
 }
 
@@ -127,6 +192,7 @@ fun GroupCallPipContent(state: GroupCallState, accent: Color = Color(0xFF26C6DA)
             Text(state.groupName.ifBlank { "Group call" }, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("${state.participants.size + 1} in call${if (elapsed.isNotBlank()) " · $elapsed" else ""}", color = Color.White.copy(alpha = .78f), fontSize = 10.sp)
         }
+        Box(Modifier.fillMaxSize().clearStuckPipOnTap())
     }
 }
 

@@ -36,6 +36,15 @@ fun IncomingShareHub(payload: IncomingSharePayload,viewModel:ChatViewModel,onCre
     }
     ShareChoice(Icons.Default.Chat,"Chat","Choose a person and send") { mode="chat" }
     ShareChoice(Icons.Default.DynamicFeed,"Post","Open Post Studio with this content") { viewModel.prepareExternalShare(payload);onDismiss();onCreatePost() }
+    // v6.5: a shared YouTube/TikTok/Vimeo/Dailymotion link can go straight to the
+    // Reels approval queue instead of a chat/post.
+    val reelLink=remember(payload.text){com.example.data.ReelLinks.firstImportable(payload.text)}
+    if(reelLink!=null){
+     ShareChoice(Icons.Default.SmartDisplay,"Submit to Reels","${reelLink.providerLabel} link — admin approve করলে Reels-এ যাবে"){
+      viewModel.submitReelLink(reelLink.canonicalUrl){_,message->Toast.makeText(context,message,Toast.LENGTH_LONG).show()}
+      onDismiss()
+     }
+    }
    }else{
     TextButton(onClick={mode="home"}){Icon(Icons.Default.ArrowBack,null);Spacer(Modifier.width(5.dp));Text("Share options")}
     var shareQuery by remember{mutableStateOf("")}
