@@ -1,19 +1,25 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v6.2: see backup_rules.xml. Cloud backup excludes sensitive prefs and
+     the message database. Direct device-to-device transfer (user-initiated,
+     cable/local) may carry the database and ordinary settings, but never
+     credentials, the app-lock hash or admin tokens. -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="sharedpref" path="convo_encrypted_account_credentials.xml"/>
+        <exclude domain="sharedpref" path="firechat_app_lock.xml"/>
+        <exclude domain="sharedpref" path="scheduled_messages_v1.xml"/>
+        <exclude domain="sharedpref" path="convo_web_deploy.xml"/>
+        <exclude domain="sharedpref" path="convo_mfa.xml"/>
+        <exclude domain="sharedpref" path="convo_device_session.xml"/>
+        <exclude domain="sharedpref" path="chat_drafts.xml"/>
+        <exclude domain="sharedpref" path="convo_login.xml"/>
+        <exclude domain="database" path="."/>
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="sharedpref" path="convo_encrypted_account_credentials.xml"/>
+        <exclude domain="sharedpref" path="firechat_app_lock.xml"/>
+        <exclude domain="sharedpref" path="convo_web_deploy.xml"/>
+        <exclude domain="sharedpref" path="convo_mfa.xml"/>
+        <exclude domain="sharedpref" path="convo_device_session.xml"/>
     </device-transfer>
-    -->
 </data-extraction-rules>

@@ -8,5 +8,7 @@ class ConvoApp : Application() {
     override fun onCreate() {
         super.onCreate()
         CallFloatingBubble.install(this)
+        // Scheduled-message alarms are lost on reboot / force-stop; re-arm them.
+        runCatching { com.example.service.ScheduledMessageManager.rescheduleAll(this) }
     }
 }

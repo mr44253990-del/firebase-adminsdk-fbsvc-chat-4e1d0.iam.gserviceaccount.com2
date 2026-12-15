@@ -143,6 +143,8 @@ fun ChatFilterMenu(
         ChatFilterMenuRow("Unread", Icons.Default.MarkChatUnread, Color(0xFF3AA0FF), selected = filter == "unread") { onFilter("unread"); onDone() }
         ChatFilterMenuRow("Archived", Icons.Default.Archive, Color(0xFF8B7BFF), selected = filter == "archived") { onFilter("archived"); onDone() }
         ChatFilterMenuRow("Locked", Icons.Default.Lock, Color(0xFFFFB03A), selected = filter == "locked") { onFilter("locked"); onDone() }
+        ChatFilterMenuRow("Pinned", Icons.Default.PushPin, Color(0xFFD81B60), selected = filter == "pinned") { onFilter("pinned"); onDone() }
+        ChatFilterMenuRow("Muted", Icons.Default.NotificationsOff, Color(0xFFE53935), selected = filter == "muted") { onFilter("muted"); onDone() }
         HorizontalDivider(Modifier.padding(horizontal = 12.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
         Text("Tools", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
         ChatFilterMenuRow("Saved", Icons.Default.Star, Color(0xFFFFB03A), false) { onSaved(); onDone() }

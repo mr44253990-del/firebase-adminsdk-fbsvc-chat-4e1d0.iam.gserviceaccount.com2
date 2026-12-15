@@ -4,6 +4,39 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## Z. Version 6.2.0 "Smart & Safe" (2026-12-15)
+
+Full research record: `docs/RESEARCH-2026-12-15.md` (3-agent audit: code/design/security).
+
+**Fixed (proven bugs):**
+- Listener leaks: users/stories/groups/group-messages/unread/presence/global-config
+  listeners are now removed before re-registering and in `onCleared()` — no more
+  duplicate listeners stacking on every login/account switch.
+- Limits: stories 300, group messages 500, chat history last 1000.
+- Scheduled messages survive reboot (boot receiver + reschedule on app start),
+  retry with back-off instead of silently vanishing, never send from the wrong
+  account, atomic unread increment.
+- Real backup/data-extraction rules: credentials, app-lock hash, admin token,
+  drafts and the message database no longer go to cloud backup.
+- Removed the inaccurate "End-to-end encrypted" claim; removed unused
+  MANAGE_OWN_CALLS permission; keystores added to .gitignore.
+- Crash fixes: account-switch banner `firstOrNull`, group poll safe-call.
+
+**New:**
+- Chat filters: **Pinned** and **Muted** (filter menu + swipe cycle), with
+  friendly filter-aware empty states (Bengali + English).
+- **Data usage** card in Settings → Smart tools (downloaded/uploaded/total
+  since last restart, no permission needed).
+- **Home-screen widget** (opens Convo; shows no message content).
+- Reduce motion now also stills the liquid-glass background (battery).
+- CI publishes the APK to a GitHub Release on main (artifact expires in 30 days).
+
+**Still pending (admin / next round):** publish firestore/database rules and
+harden them (profile doc split needed first), passphrase backup, R8 with
+device testing, rotate tokens, remove Pages site, verify Supabase RLS.
+📱 NOT tested on a real phone yet.
+
+
 ## A. Launch / loading
 - ✅ A1. Removed the separate "Securing your session" screen. The 2FA/session check now runs **inside** the animated launch screen (splash → Home, or splash → 2FA).
 - ✅ A2. After sign-in the same launch animation is reused (no second design).

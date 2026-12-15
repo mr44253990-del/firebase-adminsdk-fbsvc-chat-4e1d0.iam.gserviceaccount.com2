@@ -915,7 +915,7 @@ fun AuthScreen(
                         modifier = Modifier.size(17.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(tr("End-to-end encrypted"), color = lp.textSoft, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(tr("Private & secure chats"), color = lp.textSoft, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
 

@@ -48,6 +48,12 @@ object ScheduledMessageManager {
             .putLong(PREFIX + id + "_expiresAt", expiresAt)
             .apply()
 
+        arm(context, id, triggerAt)
+        return id
+    }
+
+    /** (Re)arm the wake-up alarm for one queued message. */
+    internal fun arm(context: Context, id: String, triggerAt: Long) {
         val intent = Intent(context, ScheduledMessageReceiver::class.java).apply {
             action = ScheduledMessageReceiver.ACTION_SEND_SCHEDULED
             putExtra(ScheduledMessageReceiver.EXTRA_ID, id)
@@ -64,7 +70,29 @@ object ScheduledMessageManager {
         } else {
             alarm.set(AlarmManager.RTC_WAKEUP, triggerAt, pending)
         }
-        return id
+    }
+
+    /**
+     * v6.2: alarms do not survive a reboot, so re-arm every queued message on boot
+     * and on app start. Anything already due while the phone was off fires shortly
+     * after boot instead of being silently lost.
+     */
+    fun rescheduleAll(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val ids = prefs.getStringSet(IDS, emptySet()).orEmpty()
+        val now = System.currentTimeMillis()
+        ids.forEach { id ->
+            val triggerAt = prefs.getLong(PREFIX + id + "_triggerAt", 0L)
+            if (triggerAt > 0L) arm(context, id, if (triggerAt <= now) now + 15_000L else triggerAt)
+        }
+    }
+
+    /** Count a failed send attempt; returns the new attempt number. */
+    internal fun bumpAttempts(context: Context, id: String): Int {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val next = prefs.getInt(PREFIX + id + "_attempts", 0) + 1
+        prefs.edit().putInt(PREFIX + id + "_attempts", next).apply()
+        return next
     }
 
     fun cancel(context: Context, id: String) {
@@ -95,6 +123,7 @@ object ScheduledMessageManager {
             .remove(PREFIX + id + "_text")
             .remove(PREFIX + id + "_triggerAt")
             .remove(PREFIX + id + "_expiresAt")
+            .remove(PREFIX + id + "_attempts")
             .apply()
     }
 
@@ -133,6 +162,15 @@ class ScheduledMessageReceiver : android.content.BroadcastReceiver() {
             pending.finish()
             return
         }
+        // v6.2: never send as a different account than the one that scheduled it.
+        // If another account is signed in (or none), keep the message queued and
+        // try again later instead of sending from the wrong identity or dropping it.
+        val signedInUid = com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid
+        if (signedInUid != senderId) {
+            ScheduledMessageManager.arm(context, id, System.currentTimeMillis() + 30 * 60_000L)
+            pending.finish()
+            return
+        }
         val message = mapOf(
             "messageId" to id,
             "senderId" to senderId,
@@ -150,8 +188,15 @@ class ScheduledMessageReceiver : android.content.BroadcastReceiver() {
         chatRef.child("members").updateChildren(mapOf(senderId to true, recipientUid to true))
         chatRef.child("messages").child(id).setValue(message).addOnCompleteListener {
             if (it.isSuccessful) {
+                // Atomic increment: the old get-then-set lost counts under races.
+                database.getReference("unread_counts").child(recipientUid).child(senderId)
+                    .setValue(com.google.firebase.database.ServerValue.increment(1))
+                database.getReference("notifications").child(recipientUid).setValue(
+                    mapOf("senderId" to senderId, "senderName" to data["senderName"], "text" to text, "timestamp" to System.currentTimeMillis())
+                )
+                ScheduledMessageManager.remove(context, id)
                 CoroutineScope(Dispatchers.IO).launch {
-                    runCatching {
+                    try {
                         val cached = Message(
                             messageId = id,
                             senderId = senderId,
@@ -163,19 +208,22 @@ class ScheduledMessageReceiver : android.content.BroadcastReceiver() {
                         )
                         AppDatabase.getDatabase(context).cacheDao()
                             .insertMessage(CachedMessage.fromMessage(cached, chatId))
+                    } catch (_: Exception) {
+                    } finally {
+                        pending.finish()
                     }
                 }
-                database.getReference("unread_counts").child(recipientUid).child(senderId)
-                    .get().addOnSuccessListener { snapshot ->
-                        val count = snapshot.getValue(Int::class.java) ?: 0
-                        snapshot.ref.setValue(count + 1)
-                    }
-                database.getReference("notifications").child(recipientUid).setValue(
-                    mapOf("senderId" to senderId, "senderName" to data["senderName"], "text" to text, "timestamp" to System.currentTimeMillis())
-                )
+            } else {
+                // v6.2: a failed send used to delete the message silently. Keep it
+                // queued and retry with back-off (5 tries), then give up.
+                val attempts = ScheduledMessageManager.bumpAttempts(context, id)
+                if (attempts >= 5) {
+                    ScheduledMessageManager.remove(context, id)
+                } else {
+                    ScheduledMessageManager.arm(context, id, System.currentTimeMillis() + attempts * 5 * 60_000L)
+                }
+                pending.finish()
             }
-            ScheduledMessageManager.remove(context, id)
-            pending.finish()
         }
     }
 }
@@ -190,3 +238,13 @@ fun Context.scheduleMessage(
     triggerAt: Long,
     expiresAt: Long = 0L
 ): String = ScheduledMessageManager.schedule(this, senderId, senderName, senderUsername, recipientUid, chatId, text, triggerAt, expiresAt)
+
+
+/** Re-arms scheduled-message alarms after a reboot (alarms are cleared by Android). */
+class ScheduledBootReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        if (intent?.action == Intent.ACTION_BOOT_COMPLETED) {
+            ScheduledMessageManager.rescheduleAll(context)
+        }
+    }
+}

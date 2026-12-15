@@ -1,13 +1,18 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
--->
+<?xml version="1.0" encoding="utf-8"?>
+<!-- v6.2: real backup rules (was the empty sample template). Sensitive
+     SharedPreferences never leave the phone in a cloud backup: encrypted
+     account credentials, the app-lock PIN hash, queued scheduled messages,
+     admin deploy token, MFA/session state, drafts and remembered logins.
+     The Room message cache is also excluded from cloud backup; chats
+     re-sync from Firebase and the in-app chat backup covers history. -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <exclude domain="sharedpref" path="convo_encrypted_account_credentials.xml"/>
+    <exclude domain="sharedpref" path="firechat_app_lock.xml"/>
+    <exclude domain="sharedpref" path="scheduled_messages_v1.xml"/>
+    <exclude domain="sharedpref" path="convo_web_deploy.xml"/>
+    <exclude domain="sharedpref" path="convo_mfa.xml"/>
+    <exclude domain="sharedpref" path="convo_device_session.xml"/>
+    <exclude domain="sharedpref" path="chat_drafts.xml"/>
+    <exclude domain="sharedpref" path="convo_login.xml"/>
+    <exclude domain="database" path="."/>
 </full-backup-content>

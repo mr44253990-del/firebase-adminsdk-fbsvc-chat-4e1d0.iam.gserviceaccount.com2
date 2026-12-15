@@ -755,7 +755,7 @@ fun HomeScreen(
             }
             if (incomingAccountBanner != null) {
                 Box(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
-                    AccountSwitchBanner(incomingAccountId = incomingAccountBanner!!.first, incomingMessage = incomingAccountBanner!!.second, rememberedAccounts = rememberedAccounts, onSwitch = { uid -> viewModel.loginRememberedAccount(rememberedAccounts.first { it.uid == uid }) { incomingAccountBanner = null } }, onDismiss = { incomingAccountBanner = null })
+                    AccountSwitchBanner(incomingAccountId = incomingAccountBanner!!.first, incomingMessage = incomingAccountBanner!!.second, rememberedAccounts = rememberedAccounts, onSwitch = { uid -> rememberedAccounts.firstOrNull { it.uid == uid }?.let { account -> viewModel.loginRememberedAccount(account) { incomingAccountBanner = null } } ?: run { incomingAccountBanner = null } }, onDismiss = { incomingAccountBanner = null })
                 }
             }
             when (currentTab) {
@@ -965,6 +965,8 @@ fun HomeScreen(
                             "unread" -> chatUsers.filter { (unreadCounts[it.uid] ?: 0) > 0 && !ConversationPrefs.isArchived(context, it.uid) }
                             "archived" -> chatUsers.filter { ConversationPrefs.isArchived(context, it.uid) }
                             "locked" -> chatUsers.filter { ConversationPrefs.isLocked(context, it.uid) }
+                            "pinned" -> chatUsers.filter { ConversationPrefs.isPinned(context, it.uid) && !ConversationPrefs.isArchived(context, it.uid) }
+                            "muted" -> chatUsers.filter { ConversationPrefs.isMuted(context, it.uid) && !ConversationPrefs.isArchived(context, it.uid) }
                             else -> chatUsers.filter { !ConversationPrefs.isArchived(context, it.uid) && !ConversationPrefs.isLocked(context, it.uid) }
                         }
                     }
@@ -1022,8 +1024,42 @@ fun HomeScreen(
                         }
 
                         if (displayedChatUsers.isEmpty()) {
+                            // v6.2: friendly, filter-aware empty state instead of bare text.
                             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                Text(if (chatUsers.isEmpty()) tr("No conversations yet — search to find people") else "Nothing in this filter yet", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(horizontal = 32.dp)) {
+                                    Box(
+                                        Modifier.size(72.dp).clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = .12f)),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            when (chatFilter) {
+                                                "unread" -> Icons.Default.MarkChatRead
+                                                "pinned" -> Icons.Default.PushPin
+                                                "muted" -> Icons.Default.NotificationsOff
+                                                "archived" -> Icons.Default.Archive
+                                                "locked" -> Icons.Default.Lock
+                                                else -> Icons.Default.Forum
+                                            },
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(34.dp)
+                                        )
+                                    }
+                                    Text(
+                                        when {
+                                            chatUsers.isEmpty() -> tr("No conversations yet — search to find people")
+                                            chatFilter == "unread" -> tr("All caught up — no unread chats")
+                                            chatFilter == "pinned" -> tr("No pinned chats yet — long-press a chat to pin it")
+                                            chatFilter == "muted" -> tr("No muted chats")
+                                            chatFilter == "archived" -> tr("No archived chats")
+                                            chatFilter == "locked" -> tr("No locked chats")
+                                            else -> tr("Nothing in this filter yet")
+                                        },
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                }
                             }
                         } else {
                             LazyColumn(
@@ -1038,7 +1074,7 @@ fun HomeScreen(
                                             onHorizontalDrag = { change, amount -> change.consume(); acc += amount },
                                             onDragEnd = {
                                                 if (kotlin.math.abs(acc) > 140f) {
-                                                    val order = listOf("all", "unread", "archived", "locked")
+                                                    val order = listOf("all", "unread", "pinned", "muted", "archived", "locked")
                                                     val i = order.indexOf(chatFilter).coerceAtLeast(0)
                                                     chatFilter = order[(i + if (acc < 0f) 1 else order.size - 1) % order.size]
                                                     Toast.makeText(context, "Filter: " + chatFilter.replaceFirstChar { it.uppercase() }, Toast.LENGTH_SHORT).show()

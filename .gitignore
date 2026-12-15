@@ -23,3 +23,10 @@ supabase/.env
 supabase/.temp/
 supabase/.branches/
 service-account*.json
+
+# Signing keys must never be committed (CI restores them from Secrets)
+*.jks
+*.keystore
+!debug.keystore
+release-upload.jks
+my-upload-key.jks

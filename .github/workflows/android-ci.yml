@@ -82,6 +82,8 @@ jobs:
   release-arm64:
     needs: validate
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout code
@@ -190,3 +192,20 @@ jobs:
             app/build/outputs/apk/release/${{ env.APK_NAME }}.sha256
           if-no-files-found: error
           retention-days: 30
+
+      # v6.2: also publish the APK as a GitHub Release on main, so the download
+      # link does not expire with the 30-day artifact retention.
+      - name: Publish APK to GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v${APP_VERSION}"
+          NOTES="Convo Chat ${APP_VERSION} (arm64-v8a). See TODO.md and docs/RESEARCH-2026-12-15.md for what changed."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "app/build/outputs/apk/release/$APK_NAME" "app/build/outputs/apk/release/$APK_NAME.sha256" --clobber
+          else
+            gh release create "$TAG" "app/build/outputs/apk/release/$APK_NAME" "app/build/outputs/apk/release/$APK_NAME.sha256" --title "Convo Chat $TAG" --notes "$NOTES"
+          fi
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/$TAG"

@@ -736,6 +736,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val storageSetupHealth: StateFlow<StorageSetupHealth> = _storageSetupHealth.asStateFlow()
 
     private var activeChatListener: ValueEventListener? = null
+    private var activeChatQuery: com.google.firebase.database.Query? = null
     private var activeChatId: String? = null
     private var activeTypingListener: ValueEventListener? = null
     private var activeTypingChatId: String? = null
@@ -766,6 +767,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var sentFriendRequestListener: ListenerRegistration? = null
     private var messageRequestListener: ListenerRegistration? = null
     private var sentMessageRequestListener: ListenerRegistration? = null
+    // v6.2: handles for listeners that used to be registered with the return value
+    // discarded, so every login/account-switch stacked another copy (duplicate work,
+    // stale-account data, extra Firestore reads). Each is removed before re-registering.
+    private var allUsersListener: ListenerRegistration? = null
+    private var storiesListener: ListenerRegistration? = null
+    private var groupsListener: ListenerRegistration? = null
+    private var groupMessagesListener: ListenerRegistration? = null
+    private var groupMessagesGroupId: String? = null
+    private var unreadCountsListener: Pair<com.google.firebase.database.DatabaseReference, ValueEventListener>? = null
+    private var globalConfigListener: Pair<com.google.firebase.database.DatabaseReference, ValueEventListener>? = null
+    private var connectedListener: Pair<com.google.firebase.database.DatabaseReference, ValueEventListener>? = null
+    private var presenceRef: com.google.firebase.database.DatabaseReference? = null
+    private var globalNotificationRef: com.google.firebase.database.DatabaseReference? = null
     private var notificationCacheJob: kotlinx.coroutines.Job? = null
     private var conversationIdsJob: kotlinx.coroutines.Job? = null
 
@@ -2065,7 +2079,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun listenToGlobalConfig() {
         try {
             val configRef = getDatabaseInstance().getReference("config").child("app_settings")
-            configRef.addValueEventListener(object : ValueEventListener {
+            globalConfigListener?.let { (ref, l) -> ref.removeEventListener(l) }
+            globalConfigListener = configRef to object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     if (snapshot.exists()) {
                         val configured = (snapshot.child("workerUrl").value as? String)
@@ -2106,7 +2121,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 override fun onCancelled(error: DatabaseError) {
                     Log.e("RTDB_CONFIG", "Listen to RTDB config failed: ${error.message}")
                 }
-            })
+            }
+            configRef.addValueEventListener(globalConfigListener!!.second)
         } catch (e: Exception) {
             Log.e("RTDB_CONFIG", "Error subscribing to global RTDB config: ${e.message}")
         }
@@ -2587,8 +2603,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun listenToUnreadCounts() {
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: return
-        getDatabaseInstance().getReference("unread_counts").child(currentUid)
-            .addValueEventListener(object : ValueEventListener {
+        val unreadRef = getDatabaseInstance().getReference("unread_counts").child(currentUid)
+        unreadCountsListener?.let { (ref, l) -> ref.removeEventListener(l) }
+        unreadCountsListener = unreadRef to object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     val counts = mutableMapOf<String, Int>()
                     for (child in snapshot.children) {
@@ -2602,7 +2619,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     counts.filter { it.value > 0 }.keys.forEach { com.example.service.DeliveryAck.ackFrom(it) }
                 }
                 override fun onCancelled(error: DatabaseError) {}
-            })
+            }
+        unreadRef.addValueEventListener(unreadCountsListener!!.second)
     }
 
     private fun getCurrentUserOrFallback(): User? {
@@ -2669,7 +2687,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadAllUsers() {
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: return
-        FirebaseFirestore.getInstance().collection("users")
+        allUsersListener?.remove()
+        allUsersListener = FirebaseFirestore.getInstance().collection("users")
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e("FIRESTORE", "Listen failed: ${error.message}")
@@ -2862,7 +2881,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val statusRef = database.getReference("status").child(uid)
         val connectedRef = database.getReference(".info/connected")
 
-        connectedRef.addValueEventListener(object : ValueEventListener {
+        connectedListener?.let { (ref, l) -> ref.removeEventListener(l) }
+        connectedListener = connectedRef to object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val connected = snapshot.getValue(Boolean::class.java) ?: false
                 if (connected) {
@@ -2876,7 +2896,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             override fun onCancelled(error: DatabaseError) {}
-        })
+        }
+        connectedRef.addValueEventListener(connectedListener!!.second)
     }
 
     private data class RawPresence(val explicitOnline: Boolean, val lastActive: Long, val onlineUntil: Long, val recordedOffline: Long)
@@ -2885,6 +2906,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun listenToAllPresences() {
         val statusRef = getDatabaseInstance().getReference("status")
+        presenceListener?.let { presenceRef?.removeEventListener(it) }
+        presenceRef = statusRef
         presenceListener = statusRef.addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
                 val leaseMs = com.example.service.PRESENCE_LEASE_MS
@@ -3065,8 +3088,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             .child(chatId)
             .child("messages")
 
-        activeChatListener = chatRef.orderByChild("timestamp")
-            .addValueEventListener(object : ValueEventListener {
+        // Keep the exact Query: RTDB only removes a listener from the same query
+        // object it was added to (a plain reference would silently not remove it).
+        activeChatQuery = chatRef.orderByChild("timestamp").limitToLast(1000)
+        activeChatListener = activeChatQuery!!.addValueEventListener(object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     val messages = mutableListOf<Message>()
                     for (childSnapshot in snapshot.children) {
@@ -3250,8 +3275,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         stopListeningToUpload()
         val chatId = activeChatId
         if (chatId != null) {
-            activeChatListener?.let {
-                getDatabaseInstance().getReference("chats").child(chatId).child("messages").removeEventListener(it)
+            activeChatListener?.let { listener ->
+                (activeChatQuery ?: getDatabaseInstance().getReference("chats").child(chatId).child("messages")).removeEventListener(listener)
             }
             activeReceiptListener?.let {
                 val uid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
@@ -3260,6 +3285,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         _chatMessagesState.value = emptyList()
         activeChatListener = null
+        activeChatQuery = null
         activeReceiptListener = null
         activeChatId = null
     }
@@ -3604,6 +3630,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: return
         val notifRef = getDatabaseInstance().getReference("notifications").child(currentUid)
 
+        globalNotificationListener?.let { globalNotificationRef?.removeEventListener(it) }
+        globalNotificationRef = notifRef
         globalNotificationListener = notifRef.addValueEventListener(object : ValueEventListener {
             private var isFirstLoad = true
             override fun onDataChange(snapshot: DataSnapshot) {
@@ -5078,7 +5106,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        FirebaseFirestore.getInstance().collection("stories")
+        storiesListener?.remove()
+        storiesListener = FirebaseFirestore.getInstance().collection("stories")
+            .orderBy("timestamp", Query.Direction.DESCENDING).limit(300)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e("FIRESTORE_STORIES", "Load failed: ${error.message}")
@@ -5777,7 +5807,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        FirebaseFirestore.getInstance().collection("groups")
+        groupsListener?.remove()
+        groupsListener = FirebaseFirestore.getInstance().collection("groups")
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e("FIRESTORE_GROUPS", "Load groups failed: ${error.message}")
@@ -6132,8 +6163,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        FirebaseFirestore.getInstance().collection("groups").document(groupId)
+        groupMessagesListener?.remove()
+        groupMessagesGroupId = groupId
+        groupMessagesListener = FirebaseFirestore.getInstance().collection("groups").document(groupId)
             .collection("messages")
+            .orderBy("timestamp", Query.Direction.DESCENDING).limit(500)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e("FIRESTORE_GROUP_MSGS", "Listen failed: ${error.message}")
@@ -6408,13 +6442,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         stopListeningToVoiceRecording()
         stopListeningToUpload()
         stopListeningToGroupVoice()
-        activeChatListener?.let { listener -> if (database != null && chatId != null) database.getReference("chats").child(chatId).child("messages").removeEventListener(listener) }
+        activeChatListener?.let { listener -> (activeChatQuery ?: database?.getReference("chats")?.child(chatId ?: "")?.child("messages"))?.removeEventListener(listener) }
         activeReceiptListener?.let { listener -> if (database != null && chatId != null && currentUid != null) database.getReference("delivery_receipts").child(currentUid).child(chatId).removeEventListener(listener) }
         activeChatThemeListener?.let { listener -> if (database != null && chatId != null) database.getReference("chat_settings").child(chatId).child("theme").removeEventListener(listener) }
         activeQuickReactionListener?.let { (ref, l) -> ref.removeEventListener(l) }; activeQuickReactionListener = null
         activeReactionsListener?.let { (ref, l) -> ref.removeEventListener(l) }; activeReactionsListener = null
         globalNotificationListener?.let { listener -> if (database != null && currentUid != null) database.getReference("notifications").child(currentUid).removeEventListener(listener) }
         flagshipRtdbListener?.let { listener -> flagshipRtdbRef?.removeEventListener(listener) }
+        allUsersListener?.remove(); allUsersListener = null
+        storiesListener?.remove(); storiesListener = null
+        groupsListener?.remove(); groupsListener = null
+        groupMessagesListener?.remove(); groupMessagesListener = null; groupMessagesGroupId = null
+        unreadCountsListener?.let { (ref, l) -> ref.removeEventListener(l) }; unreadCountsListener = null
+        globalConfigListener?.let { (ref, l) -> ref.removeEventListener(l) }; globalConfigListener = null
+        connectedListener?.let { (ref, l) -> ref.removeEventListener(l) }; connectedListener = null
+        presenceListener?.let { presenceRef?.removeEventListener(it) }; presenceListener = null; presenceRef = null
+        presenceTicker?.cancel(); presenceTicker = null
+        storageConfigListener?.remove(); storageConfigListener = null
 
         activityNotificationListener?.remove()
         currentUserProfileListener?.remove()

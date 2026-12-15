@@ -574,7 +574,7 @@ fun GroupChatScreen(
                                 }
                             }
                         } else if (GroupPolls.parse(msg.text) != null) {
-                            GroupPollCard(GroupPolls.parse(msg.text)!!, msg, group, currentUserId) { option -> viewModel.voteGroupPoll(group.id, msg.messageId, option) }
+                            GroupPolls.parse(msg.text)?.let { poll -> GroupPollCard(poll, msg, group, currentUserId) { option -> viewModel.voteGroupPoll(group.id, msg.messageId, option) } }
                         } else {
                             val isSentByMe = msg.senderId == currentUserId
                             GroupMessageBubbleItem(

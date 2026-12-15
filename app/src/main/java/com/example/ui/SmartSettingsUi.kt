@@ -159,6 +159,32 @@ fun SmartSettingsPage() {
             }) { Text(if (clearing) "Clearing…" else "Clear cache") }
             Text("Your chats, photos in chats and settings are not affected.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        // v6.2: data-usage meter (device-local, no permission needed). TrafficStats
+        // counts this app's traffic since the phone last restarted.
+        val uid = android.os.Process.myUid()
+        val rx = android.net.TrafficStats.getUidRxBytes(uid)
+        val tx = android.net.TrafficStats.getUidTxBytes(uid)
+        SmartCard(Icons.Default.SwapVert, Color(0xFF00897B), tr("Data usage"), tr("Since the phone last restarted")) {
+            if (rx < 0 || tx < 0) {
+                Text("Not available on this phone.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(tr("Downloaded"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatBytes(rx), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(tr("Uploaded"), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatBytes(tx), fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text("Total", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(formatBytes(rx + tx), fontWeight = FontWeight.Bold, fontSize = 17.sp, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                Text("Calls, photos and videos use the most data. Turning on HD photos uses more.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }
 

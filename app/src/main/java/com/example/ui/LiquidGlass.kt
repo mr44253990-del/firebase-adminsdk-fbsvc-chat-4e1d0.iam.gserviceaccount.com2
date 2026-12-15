@@ -22,6 +22,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,9 +76,31 @@ fun LiquidGlassBackground(
     baseAlpha: Float = 1f,
     beads: Boolean = true
 ) {
-    val motion = rememberInfiniteTransition(label = "liquid")
-    val t by motion.animateFloat(0f, (2 * PI).toFloat(), infiniteRepeatable(tween(26_000, easing = LinearEasing)), label = "liquid_t")
-    val bob by motion.animateFloat(-1f, 1f, infiniteRepeatable(tween(4200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "liquid_bob")
+    // v6.2: honour Settings → Smart tools → Reduce motion. The animated canvas
+    // used to run forever behind every screen, costing battery on modest phones.
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) { SmartPrefs.load(ctx) }
+    val reduceMotion by SmartPrefs.reduceMotion.collectAsState()
+    if (reduceMotion) {
+        LiquidGlassCanvas(modifier, violet, blue, baseAlpha, beads, t = 0.8f, bob = 0f)
+    } else {
+        val motion = rememberInfiniteTransition(label = "liquid")
+        val t by motion.animateFloat(0f, (2 * PI).toFloat(), infiniteRepeatable(tween(26_000, easing = LinearEasing)), label = "liquid_t")
+        val bob by motion.animateFloat(-1f, 1f, infiniteRepeatable(tween(4200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "liquid_bob")
+        LiquidGlassCanvas(modifier, violet, blue, baseAlpha, beads, t, bob)
+    }
+}
+
+@Composable
+private fun LiquidGlassCanvas(
+    modifier: Modifier,
+    violet: Color,
+    blue: Color,
+    baseAlpha: Float,
+    beads: Boolean,
+    t: Float,
+    bob: Float
+) {
     Canvas(modifier.fillMaxSize()) {
         val w = size.width; val h = size.height
         if (w < 2f || h < 2f) return@Canvas
