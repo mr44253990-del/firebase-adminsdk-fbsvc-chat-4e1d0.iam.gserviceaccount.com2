@@ -55,6 +55,8 @@ import com.google.firebase.auth.PhoneAuthOptions
 import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -369,9 +371,9 @@ object ContactMatches {
         // hashes cannot be bulk-dumped). Parallel in bounded chunks.
         val cleanHashes = hashes.filter { it.isNotBlank() }
         for (chunk in cleanHashes.chunked(60)) {
-            val uids = kotlinx.coroutines.coroutineScope {
+            val uids = coroutineScope {
                 chunk.map { hash ->
-                    kotlinx.coroutines.async {
+                    async {
                         runCatching {
                             db.collection("phone_index").document(hash).get().awaitTask()
                                 .getString("uid")?.takeIf { it.isNotBlank() && it != myUid }
