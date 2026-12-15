@@ -143,6 +143,21 @@ data class StorageSetupHealth(
     val instructions: List<String> = emptyList()
 )
 
+/**
+ * v6.9.0 file-sending honesty: the storage Worker rejects bodies over 95 MiB
+ * (firechat-storage-worker.js MAX_UPLOAD_BYTES), whatever the file type. There is no
+ * type restriction — only this size cap — so the app checks it BEFORE uploading and
+ * says so plainly instead of failing at the end. Unknown-size streams are aborted
+ * mid-upload if they cross the same cap (see ProgressUriRequestBody).
+ */
+const val MAX_CHAT_FILE_BYTES: Long = 95L * 1024L * 1024L
+
+fun fileTooLargeMessage(sizeBytes: Long): String {
+    val mb = if (sizeBytes > 0) " (%.1f MB)".format(sizeBytes / (1024.0 * 1024.0)) else ""
+    return "ফাইলটি 95 MB-এর বেশি$mb — পাঠানো যাবে না। ছোট করে বা ভাগ করে পাঠান। / " +
+        "File is over the 95 MB limit$mb and cannot be sent. Compress or split it first."
+}
+
 /** A photo / voice / file that is still uploading — shown as a bubble in the chat right away. */
 data class OutgoingUpload(
     val id: String,
@@ -156,7 +171,9 @@ data class OutgoingUpload(
     val durationSec: Int = 0,
     val failed: Boolean = false,
     val error: String = "",
-    val startedAt: Long = System.currentTimeMillis()
+    val startedAt: Long = System.currentTimeMillis(),
+    /** Bytes sent so far (derived from percent × total; 0 when the size is unknown). */
+    val sentBytes: Long = 0L
 )
 
 data class R2MediaResult(
@@ -210,7 +227,11 @@ data class ReelQueueItem(
     val senderName: String = "",
     val senderProfilePic: String = "",
     /** 0 = never expires; otherwise 1/2/3 months counted from publish time. */
-    val expiresAfterMonths: Int = 0
+    val expiresAfterMonths: Int = 0,
+    /** v6.9: days from publish; 0 = never. Default admin setting 10. */
+    val expiresAfterDays: Int = 10,
+    val embedWidth: Int = 0,
+    val embedHeight: Int = 0
 )
 
 data class AdminReelImportState(
@@ -242,6 +263,7 @@ private class ProgressBytesRequestBody(
         while (offset < bytes.size) {
             val count = minOf(chunk, bytes.size - offset)
             sink.write(bytes, offset, count); offset += count
+            if (offset > MAX_CHAT_FILE_BYTES) throw IOException(fileTooLargeMessage(bytes.size.toLong()))
             val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
             val rate = offset * 1000.0 / elapsed
             val remaining = if (rate > 0) ((bytes.size - offset) / rate).toLong() else 0L
@@ -257,17 +279,26 @@ private class ProgressUriRequestBody(
     override fun contentType() = type
     override fun contentLength() = length.takeIf { it >= 0 } ?: -1
     override fun writeTo(sink: BufferedSink) {
-        val started = System.currentTimeMillis(); var written = 0L
+        val started = System.currentTimeMillis(); var written = 0L; var lastHeartbeat = 0L
         context.contentResolver.openInputStream(uri)?.use { input ->
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 val count = input.read(buffer); if (count < 0) break
                 sink.write(buffer, 0, count); written += count
+                // Unknown-size streams cannot be preflighted: stop honestly at the cap
+                // instead of letting the Worker reject a finished 100% upload.
+                if (written > MAX_CHAT_FILE_BYTES) throw IOException(fileTooLargeMessage(written))
                 if (length > 0) {
                     val rate = written * 1000.0 / (System.currentTimeMillis() - started).coerceAtLeast(1)
-                    progress((written * 100 / length).toInt(), if (rate > 0) ((length - written) / rate).toLong() else 0)
+                    progress((written * 100 / length).toInt().coerceAtMost(100), if (rate > 0) ((length - written) / rate).toLong() else 0)
+                } else {
+                    // Size unknown: no honest percent exists. Heartbeat so the bubble can
+                    // show "sending, size unknown" instead of a frozen 0%.
+                    val now = System.currentTimeMillis()
+                    if (now - lastHeartbeat >= 500L) { lastHeartbeat = now; progress(0, -1L) }
                 }
             }
+            if (length <= 0) progress(100, 0L)
         } ?: error("Could not open selected file")
     }
 }
@@ -805,6 +836,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private var activeVoiceRecordingChatId: String? = null
     private var activeVoiceRecordingRecipientUid: String? = null
     private var activeUploadListener: ValueEventListener? = null
+    // v6.9.0: RTDB upload-progress throttle state, keyed by chatId so a progress write
+    // captured for one chat can never land in whichever chat is open later.
+    private val uploadProgressLastWriteAt = ConcurrentHashMap<String, Long>()
+    private val uploadProgressLastPercent = ConcurrentHashMap<String, Int>()
+    private var recipientUploadUpdatedAt: Long = 0L
+    private var recipientUploadExpiryJob: kotlinx.coroutines.Job? = null
+    // Real upload cancellation: the live OkHttp Call per outgoing-upload bubble id.
+    private val outgoingUploadCalls = ConcurrentHashMap<String, Call>()
+    private val cancelledUploadIds = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private var activeUploadChatId: String? = null
     private var activeUploadRecipientUid: String? = null
     private var activeGroupVoiceListener: ValueEventListener? = null
@@ -3551,23 +3591,46 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Publishes live attachment progress under an ephemeral RTDB path. */
-    fun setFileUploadState(fileName: String, percent: Int, etaSeconds: Long, active: Boolean) {
+    /** Chat id snapshot captured when an upload starts (progress must stay in that chat). */
+    fun activeChatIdSnapshot(): String? = activeChatId
+
+    /**
+     * Publishes live attachment progress under an ephemeral RTDB path.
+     * v6.9.0: throttled (a write only when the percent moved ≥1% or ≥500 ms passed —
+     * before, every 64 KB chunk wrote to RTDB), carries [updatedAt] so the receiver can
+     * drop stale state, and registers onDisconnect removal so a dead sender never
+     * leaves a frozen "sending…" indicator. [chatId] must be the chat captured at
+     * upload start; it defaults to the currently open chat for older callers.
+     */
+    fun setFileUploadState(fileName: String, percent: Int, etaSeconds: Long, active: Boolean, chatId: String? = null) {
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: return
-        val chatId = activeChatId ?: return
-        val ref = getDatabaseInstance().getReference("uploads").child(chatId).child(currentUid)
-        if (active) {
-            ref.setValue(
-                mapOf(
-                    "fileName" to fileName.take(120),
-                    "percent" to percent.coerceIn(0, 100),
-                    "etaSeconds" to etaSeconds.coerceAtLeast(0L),
-                    "active" to true
-                )
-            )
-        } else {
+        val targetChatId = chatId ?: activeChatId ?: return
+        val ref = getDatabaseInstance().getReference("uploads").child(targetChatId).child(currentUid)
+        if (!active) {
+            uploadProgressLastWriteAt.remove(targetChatId)
+            uploadProgressLastPercent.remove(targetChatId)
+            ref.onDisconnect().cancel()
             ref.removeValue()
+            return
         }
+        val pct = percent.coerceIn(0, 100)
+        val now = System.currentTimeMillis()
+        val lastAt = uploadProgressLastWriteAt[targetChatId] ?: 0L
+        val lastPct = uploadProgressLastPercent[targetChatId] ?: -1
+        val first = lastPct < 0
+        if (!first && pct < 100 && kotlin.math.abs(pct - lastPct) < 1 && now - lastAt < 500L) return
+        uploadProgressLastWriteAt[targetChatId] = now
+        uploadProgressLastPercent[targetChatId] = pct
+        if (first) ref.onDisconnect().removeValue()
+        ref.setValue(
+            mapOf(
+                "fileName" to fileName.take(120),
+                "percent" to pct,
+                "etaSeconds" to etaSeconds.coerceAtLeast(0L),
+                "active" to true,
+                "updatedAt" to ServerValue.TIMESTAMP
+            )
+        )
     }
 
     private fun startListeningToTyping(recipientUid: String) {
@@ -3620,12 +3683,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         activeUploadChatId = chatId
         activeUploadRecipientUid = recipientUid
         val uploadRef = getDatabaseInstance().getReference("uploads").child(chatId).child(recipientUid)
+        recipientUploadUpdatedAt = 0L
         activeUploadListener = uploadRef.addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
+                if (activeUploadChatId != chatId || activeUploadRecipientUid != recipientUid || activeChatId != chatId) return
                 if (!snapshot.exists() || snapshot.child("active").getValue(Boolean::class.java) != true) {
+                    recipientUploadUpdatedAt = 0L
                     _recipientUploadState.value = null
                     return
                 }
+                // v6.9.0: ignore stale progress (>15 s without an update). A missing
+                // updatedAt means an older sender build — accept it (onDisconnect and
+                // the finish write still clear it), but never show a frozen percent
+                // from a sender that died mid-upload.
+                val updatedAt = (snapshot.child("updatedAt").value as? Number)?.toLong()
+                if (updatedAt != null && System.currentTimeMillis() - updatedAt > 15_000L) {
+                    recipientUploadUpdatedAt = 0L
+                    _recipientUploadState.value = null
+                    return
+                }
+                recipientUploadUpdatedAt = updatedAt ?: System.currentTimeMillis()
                 _recipientUploadState.value = ActiveUploadState(
                     fileName = snapshot.child("fileName").getValue(String::class.java).orEmpty(),
                     percent = snapshot.child("percent").getValue(Int::class.java) ?: 0,
@@ -3634,9 +3711,24 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             override fun onCancelled(error: DatabaseError) {
-                _recipientUploadState.value = null
+                if (activeUploadChatId == chatId) _recipientUploadState.value = null
             }
         })
+        // No new snapshot arrives when a sender hangs, so expire the indicator locally.
+        recipientUploadExpiryJob?.cancel()
+        recipientUploadExpiryJob = viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(3_000L)
+                if (activeUploadChatId != chatId) break
+                val seenAt = recipientUploadUpdatedAt
+                if (_recipientUploadState.value != null && seenAt > 0L &&
+                    System.currentTimeMillis() - seenAt > 15_000L
+                ) {
+                    recipientUploadUpdatedAt = 0L
+                    _recipientUploadState.value = null
+                }
+            }
+        }
     }
 
     private fun stopListeningToUpload() {
@@ -3650,6 +3742,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         activeUploadListener = null
         activeUploadChatId = null
         activeUploadRecipientUid = null
+        recipientUploadUpdatedAt = 0L
+        recipientUploadExpiryJob?.cancel()
+        recipientUploadExpiryJob = null
         _recipientUploadState.value = null
     }
 
@@ -4331,13 +4426,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         replyToId: String? = null,
         replyToText: String? = null,
         replyToSenderName: String? = null,
-        messageIdOverride: String? = null
+        messageIdOverride: String? = null,
+        // v6.9.0: uploads capture their chat at start; finishing in another open chat
+        // must still deliver to the chat the file was picked in.
+        chatIdOverride: String? = null
     ) {
         val currentUser = _currentUserState.value ?: return
-        val chatId = activeChatId ?: return
+        val chatId = chatIdOverride ?: activeChatId ?: return
         if (text.isBlank() && imageUrl == null && voiceUrl == null && fileUrl == null) return
 
-        val isEstablishedConversation = currentUser.friends.contains(recipientUser.uid) || _chatMessagesState.value.isNotEmpty()
+        val isEstablishedConversation = chatIdOverride != null || currentUser.friends.contains(recipientUser.uid) || _chatMessagesState.value.isNotEmpty()
         if (!isEstablishedConversation) {
             val preview = when {
                 text.isNotBlank() -> text.trim()
@@ -4392,7 +4490,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             cacheDao.insertMessage(CachedMessage.fromMessage(localMessage, chatId))
         }
-        _chatMessagesState.value = (_chatMessagesState.value.filterNot { it.messageId == messageId } + localMessage).sortedBy { it.timestamp }
+        if (activeChatId == chatId) {
+            _chatMessagesState.value = (_chatMessagesState.value.filterNot { it.messageId == messageId } + localMessage).sortedBy { it.timestamp }
+        }
 
         fun relay(payload: Message) = chatRef.child(messageId).setValue(payload)
             .addOnSuccessListener {
@@ -4538,6 +4638,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val resolver=getApplication<Application>().contentResolver;var name="shared_${System.currentTimeMillis()}";var size=-1L
         resolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME,android.provider.OpenableColumns.SIZE),null,null,null)?.use{if(it.moveToFirst()){name=it.getString(0)?:name;if(!it.isNull(1))size=it.getLong(1)}}
         val mime=resolver.getType(uri)?:payload.mimeType
+        if (size > MAX_CHAT_FILE_BYTES) return onComplete(false, fileTooLargeMessage(size))
         // v5.5: the shared file gets a live upload bubble (percent + time left) inside the chat it
         // is going to, exactly like files picked from inside the chat. Before, nothing was shown.
         val shareChatId = listOf(me.uid, target.uid).sorted().joinToString("_")
@@ -4551,7 +4652,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     dismissOutgoingUpload(uploadId)
                     if (mime.startsWith("image/")) write(payload.text, imageUrl = url) else write(payload.text, url, name, mime, size)
                 },
-                { error -> failOutgoingUpload(uploadId, error) { run() }; onComplete(false, error) }
+                { error -> failOutgoingUpload(uploadId, error) { run() }; onComplete(false, error) },
+                uploadId = uploadId
             )
         }
         run()
@@ -4811,7 +4913,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         contentType: String,
         uploadKind: String = "attachment",
         onSuccess: (JSONObject) -> Unit,
-        onFailure: (String) -> Unit
+        onFailure: (String) -> Unit,
+        uploadId: String? = null
     ) {
         val config = _storageRoutingConfig.value
         if (!config.provider.equals("supabase", true)) return onFailure("Supabase storage is not the selected provider")
@@ -4829,13 +4932,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 .header("Content-Type", contentType.ifBlank { "application/octet-stream" })
                 .post(requestBody)
                 .build()
-            OkHttpClient.Builder().callTimeout(30, TimeUnit.MINUTES).build().newCall(request)
-                .enqueue(object : Callback {
+            if (uploadId != null && uploadId in cancelledUploadIds) return@addOnSuccessListener onFailure("Cancelled")
+            val call = OkHttpClient.Builder().callTimeout(30, TimeUnit.MINUTES).build().newCall(request)
+            if (uploadId != null) outgoingUploadCalls[uploadId] = call
+            call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
+                        if (uploadId != null) outgoingUploadCalls.remove(uploadId, call)
+                        if (call.isCanceled() || (uploadId != null && uploadId in cancelledUploadIds)) {
+                            viewModelScope.launch(Dispatchers.Main) { onFailure("Cancelled") }
+                            return
+                        }
                         val message = "Storage Worker upload failed: ${e.localizedMessage ?: "network error"}"
                         viewModelScope.launch(Dispatchers.Main) { onFailure(message) }
                     }
                     override fun onResponse(call: Call, response: Response) {
+                        if (uploadId != null) outgoingUploadCalls.remove(uploadId, call)
+                        if (call.isCanceled() || (uploadId != null && uploadId in cancelledUploadIds)) {
+                            response.close()
+                            viewModelScope.launch(Dispatchers.Main) { onFailure("Cancelled") }
+                            return
+                        }
                         val raw = response.body?.string().orEmpty()
                         val json = runCatching { JSONObject(raw) }.getOrElse { JSONObject() }
                         val ok = response.isSuccessful && json.optBoolean("ok", json.optBoolean("success", false))
@@ -4949,13 +5065,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }.addOnFailureListener { onComplete?.invoke() }
     }
 
-    /** Streams arbitrary attachments; there is no app-imposed size cap. */
+    /**
+     * Streams arbitrary attachments of any type. The only limit is the storage
+     * Worker's 95 MiB cap: known sizes are rejected before a byte is sent, unknown
+     * sizes stream with an honest "size unknown" bubble and abort at the cap.
+     */
     fun uploadUriToSupabase(
         uri: Uri, fileName: String, contentType: String, contentLength: Long,
-        onProgress: (Int, Long) -> Unit, onSuccess: (String) -> Unit, onFailure: (String) -> Unit
+        onProgress: (Int, Long) -> Unit, onSuccess: (String) -> Unit, onFailure: (String) -> Unit,
+        uploadId: String? = null
     ) {
+        // Providers sometimes report no SIZE; the asset descriptor often still knows.
+        val resolvedLength = if (contentLength > 0) contentLength else runCatching {
+            getApplication<Application>().contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        }.getOrDefault(-1L)
+        if (resolvedLength > MAX_CHAT_FILE_BYTES) return onFailure(fileTooLargeMessage(resolvedLength))
         if (_storageRoutingConfig.value.provider.equals("supabase", true)) {
-            val body = ProgressUriRequestBody(getApplication(), uri, contentLength, contentType.toMediaTypeOrNull()) { percent, eta ->
+            val body = ProgressUriRequestBody(getApplication(), uri, resolvedLength, contentType.toMediaTypeOrNull()) { percent, eta ->
                 viewModelScope.launch(Dispatchers.Main) { onProgress(percent, eta) }
             }
             uploadThroughStorageWorker(body, "chat_images", fileName, contentType, "attachment",
@@ -4964,7 +5090,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     if (publicUrl.isBlank()) onFailure("Storage Worker returned no public URL")
                     else { localUploadFiles[publicUrl] = uri.toString(); onSuccess(publicUrl) }
                 },
-                onFailure = onFailure
+                onFailure = onFailure,
+                uploadId = uploadId
             )
             return
         }
@@ -4974,21 +5101,31 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val objectName = "${FirebaseAuth.getInstance().currentUser?.uid.orEmpty()}/${System.currentTimeMillis()}_${UUID.randomUUID()}_$safe"
                 val encoded = objectName.split('/').joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
                 val base = "https://srfztgcdejfaesrvkarg.supabase.co/storage/v1/object"
-                val body = ProgressUriRequestBody(getApplication(), uri, contentLength, contentType.toMediaTypeOrNull()) { p, eta ->
+                val body = ProgressUriRequestBody(getApplication(), uri, resolvedLength, contentType.toMediaTypeOrNull()) { p, eta ->
                     viewModelScope.launch(Dispatchers.Main) { onProgress(p, eta) }
                 }
                 val request = Request.Builder().url("$base/chat_images/$encoded")
                     .header("apikey", "sb_publishable_BcH2xwywnUCVG48LYjPOLQ_8-y2InGA")
                     .header("Authorization", "Bearer sb_publishable_BcH2xwywnUCVG48LYjPOLQ_8-y2InGA")
                     .post(body).build()
-                OkHttpClient.Builder().callTimeout(30, TimeUnit.MINUTES).build().newCall(request).execute().use { response ->
-                    val result = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) error("Upload failed (${response.code}): ${result.take(160)}")
-                    val publicUrl = "$base/public/chat_images/$encoded"
-                    localUploadFiles[publicUrl] = uri.toString()
-                    withContext(Dispatchers.Main) { onSuccess(publicUrl) }
+                val call = OkHttpClient.Builder().callTimeout(30, TimeUnit.MINUTES).build().newCall(request)
+                if (uploadId != null) outgoingUploadCalls[uploadId] = call
+                try {
+                    call.execute().use { response ->
+                        val result = response.body?.string().orEmpty()
+                        if (!response.isSuccessful) error("Upload failed (${response.code}): ${result.take(160)}")
+                        val publicUrl = "$base/public/chat_images/$encoded"
+                        localUploadFiles[publicUrl] = uri.toString()
+                        withContext(Dispatchers.Main) { if (!call.isCanceled()) onSuccess(publicUrl) }
+                    }
+                } finally {
+                    if (uploadId != null) outgoingUploadCalls.remove(uploadId, call)
                 }
-            } catch (e: Throwable) { withContext(Dispatchers.Main) { onFailure(e.localizedMessage ?: "File upload failed") } }
+            } catch (e: Throwable) {
+                withContext(Dispatchers.Main) {
+                    onFailure(if (uploadId != null && uploadId in cancelledUploadIds) "Cancelled" else e.localizedMessage ?: "File upload failed")
+                }
+            }
         }
     }
 
@@ -5004,13 +5141,22 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val deliveredFileDeletes = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+
+    /**
+     * Receiver saved this file: remove the server copy — but ONLY when the admin
+     * "delete delivered media" switch is on, exactly like photos. Before v6.9.0 files
+     * were deleted unconditionally, so a downloaded file vanished from the server (and
+     * from every other device) even with the switch off.
+     */
     fun acknowledgeFileConsumed(messageId: String, remoteUrl: String?) {
-        if (remoteUrl.isNullOrBlank() || !remoteUrl.startsWith("http")) return
+        if (!_flagshipConfig.value.deleteDeliveredMedia) return
+        if (remoteUrl.isNullOrBlank() || !remoteUrl.startsWith("http") || !deliveredFileDeletes.add(remoteUrl)) return
         viewModelScope.launch(Dispatchers.IO) {
             if (deleteSupabaseObject(remoteUrl)) {
                 cacheDao.clearRemoteFileUrl(messageId)
                 _chatMessagesState.value = _chatMessagesState.value.map { if (it.messageId == messageId) it.copy(remoteFileUrl = null) else it }
-            }
+            } else deliveredFileDeletes.remove(remoteUrl)
         }
     }
 
@@ -5023,6 +5169,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: (String) -> Unit,
         onFailure: (String) -> Unit
     ) {
+        if (fileBytes.size > MAX_CHAT_FILE_BYTES) return onFailure(fileTooLargeMessage(fileBytes.size.toLong()))
         if (_storageRoutingConfig.value.provider.equals("supabase", true)) {
             uploadThroughStorageWorker(
                 fileBytes.toRequestBody(contentType.toMediaTypeOrNull()),
@@ -5100,21 +5247,49 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _outgoingUploads.update { it + OutgoingUpload(id, activeChatId.orEmpty(), kind, label, preview, totalBytes.coerceAtLeast(0L)) }
         return id
     }
-    fun updateOutgoingUpload(id: String, percent: Int, etaSeconds: Long) = patchUpload(id) { it.copy(percent = percent, etaSeconds = etaSeconds) }
+    fun updateOutgoingUpload(id: String, percent: Int, etaSeconds: Long) = patchUpload(id) {
+        it.copy(
+            percent = percent.coerceIn(0, 100), etaSeconds = etaSeconds,
+            sentBytes = if (it.totalBytes > 0) it.totalBytes * percent.coerceIn(0, 100) / 100L else it.sentBytes
+        )
+    }
     fun failOutgoingUpload(id: String, error: String, retry: (() -> Unit)? = null) {
-        if (retry != null) outgoingRetries[id] = retry
+        // A cancelled bubble is already gone: don't keep a retry closure for it.
+        if (retry != null && isOutgoingUploadActive(id)) outgoingRetries[id] = retry
         patchUpload(id) { it.copy(failed = true, error = WorkerHealth.friendly(error)) }
     }
     fun isOutgoingUploadActive(id: String): Boolean = _outgoingUploads.value.any { it.id == id }
 
     fun dismissOutgoingUpload(id: String) {
         outgoingRetries.remove(id)
+        outgoingUploadCalls.remove(id)
         _outgoingUploads.update { list -> list.filterNot { it.id == id } }
+    }
+
+    /**
+     * Real cancel (the bubble's X): aborts the live OkHttp call so bytes actually stop,
+     * removes the bubble, and clears the receiver's progress indicator for that chat.
+     * Before v6.9.0 the X only hid the bubble while the upload kept running.
+     */
+    fun cancelOutgoingUpload(id: String) {
+        val upload = _outgoingUploads.value.firstOrNull { it.id == id }
+        cancelledUploadIds.add(id)
+        outgoingUploadCalls.remove(id)?.cancel()
+        outgoingRetries.remove(id)
+        _outgoingUploads.update { list -> list.filterNot { it.id == id } }
+        // Clear the peer indicator only when no other file upload for that chat is live
+        // (they share one RTDB node per sender+chat).
+        if (upload != null && upload.kind == "file" && upload.chatId.isNotBlank() &&
+            _outgoingUploads.value.none { it.kind == "file" && it.chatId == upload.chatId && !it.failed }
+        ) {
+            setFileUploadState(upload.label, 0, 0L, active = false, chatId = upload.chatId)
+        }
     }
 
     fun retryOutgoingUpload(id: String) {
         val retry = outgoingRetries[id] ?: return
-        patchUpload(id) { it.copy(failed = false, error = "", percent = 0, etaSeconds = -1L, startedAt = System.currentTimeMillis()) }
+        cancelledUploadIds.remove(id)
+        patchUpload(id) { it.copy(failed = false, error = "", percent = 0, etaSeconds = -1L, sentBytes = 0L, startedAt = System.currentTimeMillis()) }
         retry()
     }
 
@@ -5140,14 +5315,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val attempt: () -> Unit = {
             uploadBytesWithProgress(
                 bucket, fileName, bytes, contentType,
-                onProgress = { percent, eta -> patchUpload(id) { it.copy(percent = percent, etaSeconds = eta) } },
+                onProgress = { percent, eta -> updateOutgoingUpload(id, percent, eta) },
                 onSuccess = { url ->
                     // Cancelled while uploading → don't send.
                     val stillWanted = isOutgoingUploadActive(id)
                     dismissOutgoingUpload(id)
                     if (stillWanted) onUploaded(url)
                 },
-                onFailure = { err -> patchUpload(id) { it.copy(failed = true, error = WorkerHealth.friendly(err)) } }
+                onFailure = { err -> patchUpload(id) { it.copy(failed = true, error = WorkerHealth.friendly(err)) } },
+                uploadId = id
             )
         }
         outgoingRetries[id] = attempt
@@ -5175,11 +5351,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             bucket, fileName, bytes, contentType,
                             onProgress = { p, eta -> updateOutgoingUpload(id, p, eta) },
                             onSuccess = { late -> val wanted = isOutgoingUploadActive(id); dismissOutgoingUpload(id); if (wanted) onLateUpload(late) },
-                            onFailure = { again -> failOutgoingUpload(id, again) }
+                            onFailure = { again -> failOutgoingUpload(id, again) },
+                            uploadId = id
                         )
                     }
                     if (cont.isActive) cont.resumeWith(Result.success(null))
-                }
+                },
+                uploadId = id
             )
         }
         if (url == null) return null
@@ -5196,8 +5374,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         contentType: String,
         onProgress: (Int, Long) -> Unit,
         onSuccess: (String) -> Unit,
-        onFailure: (String) -> Unit
+        onFailure: (String) -> Unit,
+        uploadId: String? = null
     ) {
+        if (fileBytes.size > MAX_CHAT_FILE_BYTES) return onFailure(fileTooLargeMessage(fileBytes.size.toLong()))
         val progressBody = ProgressBytesRequestBody(fileBytes, contentType.toMediaTypeOrNull()) { percent, eta ->
             viewModelScope.launch(Dispatchers.Main) { onProgress(percent, eta) }
         }
@@ -5209,7 +5389,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     if (publicUrl.isBlank()) onFailure("Storage Worker returned no public URL")
                     else { cacheOutgoingMedia(publicUrl, fileName, fileBytes); onSuccess(publicUrl) }
                 },
-                onFailure = onFailure
+                onFailure = onFailure,
+                uploadId = uploadId
             )
             return
         }
@@ -5222,18 +5403,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     .header("Authorization", "Bearer sb_publishable_BcH2xwywnUCVG48LYjPOLQ_8-y2InGA")
                     .post(progressBody)
                     .build()
-                OkHttpClient.Builder().callTimeout(10, TimeUnit.MINUTES).build().newCall(request).execute().use { response ->
-                    val bodyStr = response.body?.string().orEmpty()
-                    if (response.isSuccessful || (response.code == 400 && bodyStr.contains("Duplicate"))) {
-                        val publicUrl = "https://srfztgcdejfaesrvkarg.supabase.co/storage/v1/object/public/$bucket/$fileName"
-                        cacheOutgoingMedia(publicUrl, fileName, fileBytes)
-                        withContext(Dispatchers.Main) { onSuccess(publicUrl) }
-                    } else {
-                        withContext(Dispatchers.Main) { onFailure("Upload failed [${response.code}]: ${bodyStr.take(160)}") }
+                val call = OkHttpClient.Builder().callTimeout(10, TimeUnit.MINUTES).build().newCall(request)
+                if (uploadId != null) outgoingUploadCalls[uploadId] = call
+                try {
+                    call.execute().use { response ->
+                        val bodyStr = response.body?.string().orEmpty()
+                        if (response.isSuccessful || (response.code == 400 && bodyStr.contains("Duplicate"))) {
+                            val publicUrl = "https://srfztgcdejfaesrvkarg.supabase.co/storage/v1/object/public/$bucket/$fileName"
+                            cacheOutgoingMedia(publicUrl, fileName, fileBytes)
+                            withContext(Dispatchers.Main) { if (!call.isCanceled()) onSuccess(publicUrl) }
+                        } else {
+                            withContext(Dispatchers.Main) { onFailure("Upload failed [${response.code}]: ${bodyStr.take(160)}") }
+                        }
                     }
+                } finally {
+                    if (uploadId != null) outgoingUploadCalls.remove(uploadId, call)
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) { onFailure(e.localizedMessage ?: "Network upload error") }
+                withContext(Dispatchers.Main) {
+                    onFailure(if (uploadId != null && uploadId in cancelledUploadIds) "Cancelled" else e.localizedMessage ?: "Network upload error")
+                }
             }
         }
     }
@@ -5616,7 +5805,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         postEverywhere: Boolean = false,
         dripPerHour: Int = 0,
         category: String = "",
-        expiryMonths: Int = 0
+        expiryMonths: Int = 0,
+        expiryDays: Int? = null
     ) {
         if (!staffCan("posts")) {
             _adminReelImportState.value = _adminReelImportState.value.copy(
@@ -5653,10 +5843,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         .put("postEverywhere", postEverywhere)
                         .put("dripPerHour", dripPerHour.coerceIn(0, 600))
                         .put("category", cleanCategory)
-                        .put("expiryMonths", expiryMonths.coerceIn(0, 3))
+                        .put("expiryDays", (expiryDays ?: expiryMonths * 30).coerceIn(0, 365))
                 )
                 if (!ok && batchIndex == 0 && isOutdatedWorkerAnswer(json)) {
-                    importAdminReelsInApp(urls, postEverywhere, cleanCategory, expiryMonths.coerceIn(0, 3))
+                    importAdminReelsInApp(urls, postEverywhere, cleanCategory, (expiryDays ?: expiryMonths * 30).coerceIn(0, 365))
                     return@launch
                 }
                 if (!ok) {
@@ -5700,7 +5890,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** In-app fallback for an outdated Worker: oEmbed + create-only publish, no drip. */
-    private suspend fun importAdminReelsInApp(urls: List<String>, postEverywhere: Boolean, category: String, expiryMonths: Int = 0) {
+    private suspend fun importAdminReelsInApp(urls: List<String>, postEverywhere: Boolean, category: String, expiryDays: Int = 10) {
         val me = getCurrentUserOrFallback() ?: run {
             _adminReelImportState.value = _adminReelImportState.value.copy(importing = false, message = "Not signed in.")
             return
@@ -5720,7 +5910,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     url, status = "published", category = category,
                                     postEverywhere = postEverywhere, importedBy = me.uid,
                                     submittedBy = "", submittedByName = "", publisher = me,
-                                    expiresAfterMonths = expiryMonths
+                                    expiresAfterDays = expiryDays
                                 ) ?: return@async ReelImportLineResult(url, "invalid", reason = "Not a supported video link")
                                 val db = FirebaseFirestore.getInstance()
                                 val postRef = db.collection("posts").document(item.id)
@@ -5766,7 +5956,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildReelQueueItemClient(
         rawUrl: String, status: String, category: String, postEverywhere: Boolean,
         importedBy: String, submittedBy: String, submittedByName: String, publisher: User?,
-        expiresAfterMonths: Int = 0
+        expiresAfterMonths: Int = 0,
+        expiresAfterDays: Int = 10
     ): ReelQueueItem? {
         var parsed = ReelLinks.parse(rawUrl) ?: return null
         val meta = fetchReelOEmbed(parsed)
@@ -5803,7 +5994,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             importedBy = importedBy, submittedBy = submittedBy, submittedByName = submittedByName,
             senderId = publisher?.uid.orEmpty(), senderName = publisher?.name.orEmpty(),
             senderProfilePic = publisher?.profileImageUrl.orEmpty(),
-            expiresAfterMonths = expiresAfterMonths.coerceIn(0, 3)
+            expiresAfterMonths = expiresAfterMonths.coerceIn(0, 3),
+            expiresAfterDays = expiresAfterDays.coerceIn(0, 365)
         )
     }
 
@@ -5829,7 +6021,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         "publishedAt" to item.publishedAt, "importedBy" to item.importedBy,
         "submittedBy" to item.submittedBy, "submittedByName" to item.submittedByName,
         "senderId" to item.senderId, "senderName" to item.senderName,
-        "senderProfilePic" to item.senderProfilePic, "expiresAfterMonths" to item.expiresAfterMonths
+        "senderProfilePic" to item.senderProfilePic, "expiresAfterMonths" to item.expiresAfterMonths,
+        "expiresAfterDays" to item.expiresAfterDays, "embedWidth" to item.embedWidth, "embedHeight" to item.embedHeight
     )
 
     /** Post doc for a queue item; publisher owns it (never the submitting user). */
@@ -5853,7 +6046,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         "tags" to item.tags, "taggedUserIds" to emptyList<String>(),
         "feeling" to "", "backgroundStyle" to "glass", "textAnimation" to "none",
          "r2ObjectKeys" to emptyList<String>(),
-        "expiresAt" to if (item.expiresAfterMonths > 0) now + item.expiresAfterMonths * 30L * 24 * 60 * 60 * 1000 else 0L,
+        "expiresAt" to if (item.expiresAfterDays > 0) now + item.expiresAfterDays * 24L * 60 * 60 * 1000 else 0L,
+        "expiresAfterDays" to item.expiresAfterDays, "embedWidth" to item.embedWidth, "embedHeight" to item.embedHeight,
         "searchKeywords" to ReelLinks.searchKeywords(item.title, item.authorName, item.category, tags = item.tags),
         "mediaReactions" to emptyMap<String, Any>(),
         "autoGenerated" to false, "autoPostType" to ""
@@ -5888,7 +6082,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         senderId = get("senderId") as? String ?: "",
         senderName = get("senderName") as? String ?: "",
         senderProfilePic = get("senderProfilePic") as? String ?: "",
-        expiresAfterMonths = (get("expiresAfterMonths") as? Number)?.toInt()?.coerceIn(0, 3) ?: 0
+        expiresAfterMonths = (get("expiresAfterMonths") as? Number)?.toInt()?.coerceIn(0, 3) ?: 0,
+        expiresAfterDays = (get("expiresAfterDays") as? Number)?.toInt()?.coerceIn(0, 365)
+            ?: ((get("expiresAfterMonths") as? Number)?.toInt()?.times(30) ?: 10),
+        embedWidth = (get("embedWidth") as? Number)?.toInt() ?: 0,
+        embedHeight = (get("embedHeight") as? Number)?.toInt() ?: 0
     )
 
     fun loadReelQueue() {
@@ -5918,16 +6116,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Approve a pending submission, or publish a queued item right now. */
-    fun publishReelQueueItem(item: ReelQueueItem, category: String? = null, postEverywhere: Boolean? = null, expiryMonths: Int? = null) {
+    fun publishReelQueueItem(item: ReelQueueItem, category: String? = null, postEverywhere: Boolean? = null, expiryMonths: Int? = null, expiryDays: Int? = null) {
         if (!staffCan("posts")) return
         viewModelScope.launch {
             val payload = JSONObject().put("id", item.id)
             if (category != null) payload.put("category", category.take(40))
             if (postEverywhere != null) payload.put("postEverywhere", postEverywhere)
-            if (expiryMonths != null) payload.put("expiryMonths", expiryMonths.coerceIn(0, 3))
+            if (expiryDays != null) payload.put("expiryDays", expiryDays.coerceIn(0, 365)) else if (expiryMonths != null) payload.put("expiryDays", (expiryMonths * 30).coerceIn(0, 365))
             val (ok, json) = workerPostAwait("/admin/reels/queue/publish-now", payload)
             if (!ok && isOutdatedWorkerAnswer(json)) {
-                publishReelQueueItemInApp(item, category, postEverywhere, expiryMonths)
+                publishReelQueueItemInApp(item, category, postEverywhere, expiryDays ?: expiryMonths?.times(30))
             } else if (!ok) {
                 _adminReelImportState.value = _adminReelImportState.value.copy(
                     message = "Publish failed: ${json.optString("error", "Worker request failed")}"
@@ -5938,12 +6136,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun publishReelQueueItemInApp(item: ReelQueueItem, category: String?, postEverywhere: Boolean?, expiryMonths: Int? = null) {
+    private suspend fun publishReelQueueItemInApp(item: ReelQueueItem, category: String?, postEverywhere: Boolean?, expiryDays: Int? = null) {
         val me = getCurrentUserOrFallback() ?: return
         val merged = item.copy(
             category = category ?: item.category,
             postEverywhere = postEverywhere ?: item.postEverywhere,
-            expiresAfterMonths = (expiryMonths ?: item.expiresAfterMonths).coerceIn(0, 3)
+            expiresAfterDays = (expiryDays ?: item.expiresAfterDays).coerceIn(0, 365)
         )
         withContext(Dispatchers.IO) {
             runCatching {
@@ -5958,7 +6156,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             "status" to "published", "publishedAt" to System.currentTimeMillis(),
                             "updatedAt" to System.currentTimeMillis(), "category" to merged.category,
                             "postEverywhere" to merged.postEverywhere,
-                            "expiresAfterMonths" to merged.expiresAfterMonths
+                            "expiresAfterMonths" to merged.expiresAfterMonths, "expiresAfterDays" to merged.expiresAfterDays
                         )
                     )
                 )
@@ -6035,7 +6233,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Any user: suggest a YouTube/TikTok/Vimeo/Dailymotion link for Reels approval. */
+    /** Any user: publish a YouTube/TikTok/Vimeo/Dailymotion link to Reels directly (v6.9, no approval). */
     fun submitReelLink(rawUrl: String, onResult: (Boolean, String) -> Unit) {
         val url = ReelLinks.extractUrls(rawUrl).firstOrNull() ?: rawUrl.trim()
         if (ReelLinks.parse(url) == null) {
@@ -6046,8 +6244,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val (ok, json) = workerPostAwait("/reels/submit", JSONObject().put("url", url))
             when {
                 ok && json.optString("status") == "duplicate" ->
-                    onResult(true, "Already in the Reels library or waiting for review.")
-                ok -> onResult(true, "Sent for approval — the admin will review it.")
+                    onResult(true, "Already in the Reels library.")
+                ok -> onResult(true, "Published to Reels • সরাসরি publish হয়ে গেছে।")
                 isOutdatedWorkerAnswer(json) -> submitReelLinkInApp(url, onResult)
                 else -> onResult(false, json.optString("error", "Submit failed. Try again."))
             }
@@ -6075,10 +6273,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (Tasks.await(ref.get()).exists() ||
                     Tasks.await(db.collection("posts").document(item.id).get()).exists()
                 ) {
-                    true to "Already in the Reels library or waiting for review."
+                    true to "Already in the Reels library."
                 } else {
                     Tasks.await(ref.set(reelQueueMap(item)))
-                    true to "Sent for approval — the admin will review it."
+                    true to "Sent — update the Worker for direct publish (old Worker needs admin review)."
                 }
             }.getOrElse { false to (it.localizedMessage ?: "Submit failed. Try again.") }
         }
@@ -6278,6 +6476,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 provider = doc.getString("provider") ?: "",
                 providerVideoId = doc.getString("providerVideoId") ?: "",
                 embedUrl = doc.getString("embedUrl") ?: "",
+                embedWidth = doc.getLong("embedWidth")?.toInt() ?: 0,
+                embedHeight = doc.getLong("embedHeight")?.toInt() ?: 0,
                 authorName = doc.getString("authorName") ?: "",
                 authorUrl = doc.getString("authorUrl") ?: "",
                 category = doc.getString("category") ?: "",

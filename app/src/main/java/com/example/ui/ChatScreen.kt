@@ -89,6 +89,9 @@ import com.example.data.User
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.google.firebase.auth.FirebaseAuth
 import java.io.File
 import java.io.InputStream
@@ -522,53 +525,160 @@ fun ChatScreen(
         val mime = context.contentResolver.getType(uri)?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
             ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(fileName.substringAfterLast('.', "").lowercase())
             ?: "application/octet-stream"
+        // v6.9.0 honesty: any file type is allowed, but the storage Worker caps uploads
+        // at 95 MiB. Say so BEFORE uploading instead of failing at 100%.
+        if (fileSize > MAX_CHAT_FILE_BYTES) {
+            Toast.makeText(context, fileTooLargeMessage(fileSize), Toast.LENGTH_LONG).show()
+            return@rememberLauncherForActivityResult
+        }
+        if (fileSize <= 0L) {
+            Toast.makeText(context, "সাইজ জানা যায়নি — 95 MB-এর বেশি হলে upload থেমে যাবে / Size unknown; the upload will stop if it passes 95 MB", Toast.LENGTH_LONG).show()
+        }
+        // Capture the chat now: progress/cancel must stay with THIS chat even if the
+        // user opens another conversation while the file uploads.
+        val uploadChatId = viewModel.activeChatIdSnapshot()
         // The file shows up in the chat right away as an uploading bubble; the composer stays usable.
         val upId = viewModel.startOutgoingUpload("file", fileName, fileSize)
         fun startFileUpload() {
-            viewModel.setFileUploadState(fileName, 0, 0L, active = true)
+            viewModel.setFileUploadState(fileName, 0, 0L, active = true, chatId = uploadChatId)
             viewModel.uploadUriToSupabase(uri, fileName, mime, fileSize,
                 onProgress = { percent, eta ->
                     viewModel.updateOutgoingUpload(upId, percent, eta)
-                    viewModel.setFileUploadState(fileName, percent, eta, active = true)
+                    viewModel.setFileUploadState(fileName, percent, eta, active = true, chatId = uploadChatId)
                 },
                 onSuccess = { url ->
-                    viewModel.setFileUploadState(fileName, 100, 0L, active = false)
+                    viewModel.setFileUploadState(fileName, 100, 0L, active = false, chatId = uploadChatId)
                     val wanted = viewModel.isOutgoingUploadActive(upId)
                     viewModel.dismissOutgoingUpload(upId)
-                    if (wanted) viewModel.sendMessage(recipient, "", fileUrl = url, fileName = fileName, fileMimeType = mime, fileSize = fileSize)
+                    if (wanted) viewModel.sendMessage(recipient, "", fileUrl = url, fileName = fileName, fileMimeType = mime, fileSize = fileSize, chatIdOverride = uploadChatId)
                 },
                 onFailure = { error ->
-                    viewModel.setFileUploadState(fileName, 0, 0L, active = false)
+                    viewModel.setFileUploadState(fileName, 0, 0L, active = false, chatId = uploadChatId)
                     viewModel.failOutgoingUpload(upId, error) { startFileUpload() }
-                })
+                },
+                uploadId = upId)
         }
         startFileUpload()
     }
 
-    val sendScannedDocument: (Uri, String, String) -> Unit = { uri, fileName, mime ->
+    // v6.9.0 smart scan: ML Kit returns a PDF (all pages) + one JPEG per page. Nothing
+    // is sent immediately any more — a pre-send sheet shows page count + first-page
+    // preview, lets the name be edited, offers Save to Downloads and OCR "Copy text",
+    // and only then sends. If ML Kit returned JPEGs without a PDF, a PDF is built from
+    // ALL pages with PdfDocument (before, pages 2+ were silently dropped).
+    data class PendingScan(val pdfUri: Uri?, val pageUris: List<Uri>, val pageCount: Int)
+    var pendingScan by remember { mutableStateOf<PendingScan?>(null) }
+    var scanName by remember { mutableStateOf("") }
+    var scanBusy by remember { mutableStateOf(false) }
+    var ocrText by remember { mutableStateOf("") }
+    var ocrRunning by remember { mutableStateOf(false) }
+    var ocrDone by remember { mutableStateOf(false) }
+
+    val sendScannedDocument: (Uri, String, String, Long) -> Unit = { uri, fileName, mime, knownSize ->
         if (!conversationAccepted) {
             Toast.makeText(context, "Accept the conversation before sending a document", Toast.LENGTH_SHORT).show()
         } else {
-            val fileSize = runCatching {
+            val fileSize = if (knownSize > 0) knownSize else runCatching {
                 context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c -> if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L } ?: -1L
             }.getOrDefault(-1L)
-            val upId = viewModel.startOutgoingUpload("file", fileName, fileSize)
-            fun uploadScan() {
-                viewModel.setFileUploadState(fileName, 0, 0L, active = true)
-                viewModel.uploadUriToSupabase(uri, fileName, mime, fileSize,
-                    onProgress = { percent, eta -> viewModel.updateOutgoingUpload(upId, percent, eta); viewModel.setFileUploadState(fileName, percent, eta, active = true) },
-                    onSuccess = { url ->
-                        viewModel.setFileUploadState(fileName, 100, 0L, active = false)
-                        val wanted = viewModel.isOutgoingUploadActive(upId)
-                        viewModel.dismissOutgoingUpload(upId)
-                        if (wanted) viewModel.sendMessage(recipient, "", fileUrl = url, fileName = fileName, fileMimeType = mime, fileSize = fileSize)
-                    },
-                    onFailure = { error -> viewModel.setFileUploadState(fileName, 0, 0L, active = false); viewModel.failOutgoingUpload(upId, error) { uploadScan() } }
-                )
+            if (fileSize > MAX_CHAT_FILE_BYTES) {
+                Toast.makeText(context, fileTooLargeMessage(fileSize), Toast.LENGTH_LONG).show()
+            } else {
+                val uploadChatId = viewModel.activeChatIdSnapshot()
+                val upId = viewModel.startOutgoingUpload("file", fileName, fileSize)
+                fun uploadScan() {
+                    viewModel.setFileUploadState(fileName, 0, 0L, active = true, chatId = uploadChatId)
+                    viewModel.uploadUriToSupabase(uri, fileName, mime, fileSize,
+                        onProgress = { percent, eta -> viewModel.updateOutgoingUpload(upId, percent, eta); viewModel.setFileUploadState(fileName, percent, eta, active = true, chatId = uploadChatId) },
+                        onSuccess = { url ->
+                            viewModel.setFileUploadState(fileName, 100, 0L, active = false, chatId = uploadChatId)
+                            val wanted = viewModel.isOutgoingUploadActive(upId)
+                            viewModel.dismissOutgoingUpload(upId)
+                            if (wanted) viewModel.sendMessage(recipient, "", fileUrl = url, fileName = fileName, fileMimeType = mime, fileSize = fileSize, chatIdOverride = uploadChatId)
+                        },
+                        onFailure = { error -> viewModel.setFileUploadState(fileName, 0, 0L, active = false, chatId = uploadChatId); viewModel.failOutgoingUpload(upId, error) { uploadScan() } },
+                        uploadId = upId
+                    )
+                }
+                uploadScan()
             }
-            uploadScan()
         }
     }
+
+    /** Builds one PDF from every scanned page JPEG (used when ML Kit gave no PDF). */
+    suspend fun buildScanPdf(pageUris: List<Uri>): Pair<Uri, Long>? = withContext(Dispatchers.IO) {
+        runCatching {
+            val doc = android.graphics.pdf.PdfDocument()
+            try {
+                pageUris.forEach { pageUri ->
+                    val bitmap = context.contentResolver.openInputStream(pageUri)?.use { android.graphics.BitmapFactory.decodeStream(it) }
+                        ?: return@forEach
+                    // A4 at ~150 dpi; scale the page image to fit, keep every page.
+                    val pageInfo = android.graphics.pdf.PdfDocument.PageInfo.Builder(1240, 1754, doc.pages.size + 1).create()
+                    val page = doc.startPage(pageInfo)
+                    val scale = minOf(1240f / bitmap.width, 1754f / bitmap.height)
+                    val w = bitmap.width * scale; val h = bitmap.height * scale
+                    page.canvas.drawColor(android.graphics.Color.WHITE)
+                    page.canvas.drawBitmap(bitmap, null, android.graphics.RectF((1240f - w) / 2f, (1754f - h) / 2f, (1240f + w) / 2f, (1754f + h) / 2f), null)
+                    doc.finishPage(page)
+                    bitmap.recycle()
+                }
+                if (doc.pages.isEmpty()) return@runCatching null
+                val outFile = File(context.cacheDir, "scan_${System.currentTimeMillis()}.pdf")
+                outFile.outputStream().use { doc.writeTo(it) }
+                Uri.fromFile(outFile) to outFile.length()
+            } finally {
+                doc.close()
+            }
+        }.getOrNull()
+    }
+
+    /** Resolves the sendable/saveable PDF: ML Kit's own, or one built from all pages. */
+    suspend fun resolveScanPdf(scan: PendingScan): Pair<Uri, Long>? {
+        scan.pdfUri?.let { pdf ->
+            val size = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.query(pdf, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+                    } ?: -1L
+                }.getOrDefault(-1L)
+            }
+            return pdf to size
+        }
+        return buildScanPdf(scan.pageUris)
+    }
+
+    // OCR runs as soon as the sheet opens so "Copy text" is ready. ML Kit's bundled
+    // recognizer reads Latin/English script only — Bengali is NOT supported, and the
+    // sheet says so instead of pretending.
+    LaunchedEffect(pendingScan) {
+        val scan = pendingScan ?: return@LaunchedEffect
+        ocrText = ""; ocrDone = false
+        if (scan.pageUris.isEmpty()) { ocrDone = true; return@LaunchedEffect }
+        ocrRunning = true
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        try {
+            val pages = mutableListOf<String>()
+            for (pageUri in scan.pageUris) {
+                val text = kotlinx.coroutines.suspendCancellableCoroutine<String> { cont ->
+                    runCatching { InputImage.fromFilePath(context, pageUri) }
+                        .onSuccess { image ->
+                            recognizer.process(image)
+                                .addOnSuccessListener { if (cont.isActive) cont.resumeWith(Result.success(it.text)) }
+                                .addOnFailureListener { if (cont.isActive) cont.resumeWith(Result.success("")) }
+                        }
+                        .onFailure { if (cont.isActive) cont.resumeWith(Result.success("")) }
+                }
+                if (text.isNotBlank()) pages += text.trim()
+            }
+            ocrText = pages.joinToString("\n\n")
+        } finally {
+            runCatching { recognizer.close() }
+            ocrRunning = false
+            ocrDone = true
+        }
+    }
+
     val documentScanner = remember {
         GmsDocumentScanning.getClient(
             GmsDocumentScannerOptions.Builder()
@@ -583,12 +693,11 @@ fun ChatScreen(
         if (result.resultCode == android.app.Activity.RESULT_OK) {
             val scan = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
             val pdfUri = scan?.pdf?.uri
-            val pageUri = scan?.pages?.firstOrNull()?.imageUri
-            val uri = pdfUri ?: pageUri
-            if (uri != null) {
-                val isPdf = pdfUri != null
-                val name = "scan_${System.currentTimeMillis()}" + if (isPdf) ".pdf" else ".jpg"
-                sendScannedDocument(uri, name, if (isPdf) "application/pdf" else "image/jpeg")
+            val pageUris = scan?.pages?.map { it.imageUri } ?: emptyList()
+            val pageCount = scan?.pdf?.pageCount?.takeIf { it > 0 } ?: pageUris.size
+            if (pdfUri != null || pageUris.isNotEmpty()) {
+                scanName = "scan_" + SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                pendingScan = PendingScan(pdfUri, pageUris, pageCount.coerceAtLeast(1))
             } else Toast.makeText(context, "No scanned pages were returned", Toast.LENGTH_SHORT).show()
         }
     }
@@ -600,6 +709,135 @@ fun ChatScreen(
             else documentScanner.getStartScanIntent(activity)
                 .addOnSuccessListener { sender -> documentScannerLauncher.launch(IntentSenderRequest.Builder(sender).build()) }
                 .addOnFailureListener { error -> Toast.makeText(context, "Scanner unavailable: ${error.localizedMessage}", Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    pendingScan?.let { scan ->
+        ModalBottomSheet(
+            onDismissRequest = { if (!scanBusy) pendingScan = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp).padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Scanned document", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    "${scan.pageCount} page${if (scan.pageCount == 1) "" else "s"} · PDF" +
+                        if (scan.pdfUri == null) " (built from all ${scan.pageUris.size} scanned pages)" else "",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp
+                )
+                val firstPage = scan.pageUris.firstOrNull()
+                if (firstPage != null) {
+                    AsyncImage(
+                        model = firstPage, contentDescription = "First scanned page",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 240.dp).clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                    )
+                } else if (scan.pdfUri != null) {
+                    PdfFirstPage(scan.pdfUri)
+                }
+                OutlinedTextField(
+                    value = scanName, onValueChange = { scanName = it.take(80) },
+                    label = { Text("File name") }, suffix = { Text(".pdf") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                // OCR result + honest language note.
+                when {
+                    ocrRunning -> Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Reading text (OCR)…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    ocrDone && ocrText.isNotBlank() -> Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .6f)).padding(12.dp)
+                    ) {
+                        Text("Text found on ${scan.pageCount} page${if (scan.pageCount == 1) "" else "s"}", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Text(ocrText, fontSize = 12.sp, maxLines = 5, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    ocrDone -> Text(
+                        "No English/Latin text found. OCR cannot read Bengali (বাংলা) yet — ML Kit has no Bengali recognizer.",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (ocrText.isNotBlank()) {
+                    Text(
+                        "OCR reads English/Latin script only — বাংলা text is not supported by ML Kit.",
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = { pendingScan = null }, enabled = !scanBusy,
+                        modifier = Modifier.weight(1f)
+                    ) { Text("Cancel") }
+                    OutlinedButton(
+                        onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Scanned text", ocrText))
+                            Toast.makeText(context, "Text copied", Toast.LENGTH_SHORT).show()
+                        },
+                        enabled = ocrText.isNotBlank(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy text")
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            scanBusy = true
+                            uiScope.launch {
+                                val resolved = resolveScanPdf(scan)
+                                val name = scanName.trim().ifBlank { "scan_${System.currentTimeMillis()}" } + ".pdf"
+                                val saved = resolved != null && withContext(Dispatchers.IO) {
+                                    ReceivedFiles.saveLocalFileToDownloads(context, resolved.first, name, "application/pdf")
+                                }
+                                scanBusy = false
+                                if (saved) {
+                                    Toast.makeText(context, "Saved to Downloads/${ReceivedFiles.APP_FOLDER}/PDF/$name", Toast.LENGTH_LONG).show()
+                                    pendingScan = null
+                                } else Toast.makeText(context, "Could not save to Downloads on this phone", Toast.LENGTH_LONG).show()
+                            }
+                        },
+                        enabled = !scanBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Download, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save to Downloads", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Button(
+                        onClick = {
+                            scanBusy = true
+                            uiScope.launch {
+                                val resolved = resolveScanPdf(scan)
+                                scanBusy = false
+                                if (resolved == null) {
+                                    Toast.makeText(context, "Could not build the PDF from the scanned pages", Toast.LENGTH_LONG).show()
+                                } else {
+                                    val name = scanName.trim().ifBlank { "scan_${System.currentTimeMillis()}" } + ".pdf"
+                                    pendingScan = null
+                                    sendScannedDocument(resolved.first, name, "application/pdf", resolved.second)
+                                }
+                            }
+                        },
+                        enabled = !scanBusy,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (scanBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                        else Icon(Icons.Default.Send, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Send PDF")
+                    }
+                }
+            }
         }
     }
 
@@ -1266,7 +1504,7 @@ fun ChatScreen(
                             upload = up,
                             accent = bubbleAccent ?: MaterialTheme.colorScheme.primary,
                             onRetry = { viewModel.retryOutgoingUpload(up.id) },
-                            onCancel = { viewModel.dismissOutgoingUpload(up.id) }
+                            onCancel = { viewModel.cancelOutgoingUpload(up.id) }
                         )
                     }
                     items(visibleMessages.reversed(), key = { it.messageId }) { rawMsg ->
@@ -2652,16 +2890,29 @@ private fun GenericFileBubble(message: Message, onConsumed: () -> Unit, accent: 
         return
     }
     if (mime.startsWith("audio/")) {
-        VoicePlayerBubble(message.remoteFileUrl ?: message.fileUrl.orEmpty(), 0, onPlaybackStarted = onConsumed, accent = accent, contentColor = contentColor, title = name)
+        val localAudio = message.fileUrl?.takeIf { it.startsWith("content://") || it.startsWith("file://") }
+        VoicePlayerBubble(localAudio ?: message.remoteFileUrl ?: message.fileUrl.orEmpty(), 0, onPlaybackStarted = onConsumed, accent = accent, contentColor = contentColor, title = name)
         return
     }
     var downloadId by remember(message.messageId) { mutableLongStateOf(ReceivedFiles.downloadIdFor(context, message.messageId)) }
     var progress by remember(message.messageId) { mutableIntStateOf(0) }
+    var downloadedBytes by remember(message.messageId) { mutableLongStateOf(0L) }
+    var downloadTotalBytes by remember(message.messageId) { mutableLongStateOf(message.fileSize ?: 0L) }
+    var downloadSpeedBps by remember(message.messageId) { mutableLongStateOf(0L) }
+    var downloadFailed by remember(message.messageId) { mutableStateOf(false) }
+    var downloadPaused by remember(message.messageId) { mutableStateOf(false) }
     var localUri by remember(message.messageId) { mutableStateOf<Uri?>(null) }
     var showPdf by remember(message.messageId) { mutableStateOf(false) }
     var showText by remember(message.messageId) { mutableStateOf(false) }
     var showUniversal by remember(message.messageId) { mutableStateOf(false) }
     val receivedByMe = remember(message.senderId) { message.senderId != com.google.firebase.auth.FirebaseAuth.getInstance().currentUser?.uid }
+    // v6.9.0: the sender opens their own local copy — never downloads their file back.
+    LaunchedEffect(message.messageId) {
+        if (!receivedByMe && localUri == null) {
+            val local = withContext(Dispatchers.IO) { ReceivedFiles.localCopyUri(context, message.fileUrl) }
+            if (local != null) localUri = local
+        }
+    }
     // WhatsApp-style: received files save themselves into Downloads/Convo Chat/<type>.
     LaunchedEffect(message.messageId, autoSaveAllowed) {
         if (autoSaveAllowed && receivedByMe && downloadId <= 0L) {
@@ -2671,22 +2922,61 @@ private fun GenericFileBubble(message: Message, onConsumed: () -> Unit, accent: 
         }
     }
     LaunchedEffect(downloadId) {
-        if (downloadId <= 0) return@LaunchedEffect
+        if (downloadId <= 0 || localUri != null) return@LaunchedEffect
         val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        while (localUri == null) {
+        var lastBytes = -1L
+        var lastAt = System.currentTimeMillis()
+        while (localUri == null && !downloadFailed) {
+            var finished = false
             manager.query(DownloadManager.Query().setFilterById(downloadId)).use { cursor ->
-                if (!cursor.moveToFirst()) { downloadId = 0L; return@LaunchedEffect }
-                run {
+                if (!cursor.moveToFirst()) {
+                    // Record gone (cleared from Downloads): honest failed state + Retry,
+                    // instead of silently flipping back to a fresh Download button.
+                    downloadFailed = true; finished = true
+                } else {
                     val total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
                     val done = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-                    if (total > 0) progress = (done * 100 / total).toInt()
+                    if (total > 0) {
+                        downloadTotalBytes = total
+                        progress = (done * 100 / total).toInt().coerceIn(0, 100)
+                    }
+                    downloadedBytes = done.coerceAtLeast(0L)
+                    val now = System.currentTimeMillis()
+                    if (lastBytes >= 0 && done > lastBytes && now > lastAt) {
+                        val instant = (done - lastBytes) * 1000L / (now - lastAt)
+                        downloadSpeedBps = if (downloadSpeedBps <= 0) instant else (downloadSpeedBps * 2 + instant) / 3
+                    }
+                    lastBytes = done; lastAt = now
                     when (cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))) {
-                        DownloadManager.STATUS_SUCCESSFUL -> { localUri = manager.getUriForDownloadedFile(downloadId) ?: return@LaunchedEffect; onConsumed() }
-                        DownloadManager.STATUS_FAILED -> return@LaunchedEffect
+                        DownloadManager.STATUS_SUCCESSFUL -> {
+                            val uri = manager.getUriForDownloadedFile(downloadId)
+                            if (uri != null) { localUri = uri; if (receivedByMe) onConsumed() }
+                            else downloadFailed = true
+                            finished = true
+                        }
+                        DownloadManager.STATUS_FAILED -> { downloadFailed = true; finished = true }
+                        DownloadManager.STATUS_PAUSED -> downloadPaused = true
+                        else -> downloadPaused = false
                     }
                 }
             }
+            if (finished) break
             delay(500)
+        }
+    }
+    fun retryDownload() {
+        val source = message.remoteFileUrl ?: message.fileUrl
+        if (source?.startsWith("http") != true) {
+            Toast.makeText(context, "This file is no longer on the server", Toast.LENGTH_LONG).show()
+            return
+        }
+        downloadFailed = false; downloadPaused = false; progress = 0
+        downloadedBytes = 0L; downloadSpeedBps = 0L
+        // enqueue() reuses a live download and starts a fresh one after a failure.
+        downloadId = ReceivedFiles.enqueue(context, message.messageId, source, name, mime)
+        if (downloadId <= 0L) {
+            downloadFailed = true
+            Toast.makeText(context, "Download could not start", Toast.LENGTH_SHORT).show()
         }
     }
     val isPdf = mime == "application/pdf"
@@ -2740,9 +3030,42 @@ private fun GenericFileBubble(message: Message, onConsumed: () -> Unit, accent: 
                 )
             }
         }
-        if (downloadId > 0 && localUri == null) {
-            LinearProgressIndicator(progress = { progress / 100f }, color = accent, trackColor = contentColor.copy(alpha = .15f), modifier = Modifier.fillMaxWidth().clip(CircleShape))
-            Text("Saving to Downloads/${ReceivedFiles.APP_FOLDER}/${ReceivedFiles.folderFor(mime, name)} · $progress%", color = contentColor.copy(alpha = .75f), fontSize = 10.sp)
+        if (downloadFailed && localUri == null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.ErrorOutline, null, tint = Color(0xFFE53935), modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "Download failed" + if (downloadedBytes > 0) " at ${ReceivedFiles.formatBytes(downloadedBytes)}" else "",
+                    color = Color(0xFFE53935), fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "Retry", color = accent, fontWeight = FontWeight.Bold, fontSize = 12.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { retryDownload() }.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        } else if (downloadId > 0 && localUri == null) {
+            if (downloadTotalBytes > 0) {
+                LinearProgressIndicator(progress = { progress / 100f }, color = accent, trackColor = contentColor.copy(alpha = .15f), modifier = Modifier.fillMaxWidth().clip(CircleShape))
+            } else {
+                LinearProgressIndicator(color = accent, trackColor = contentColor.copy(alpha = .15f), modifier = Modifier.fillMaxWidth().clip(CircleShape))
+            }
+            val etaSeconds = if (downloadSpeedBps > 0 && downloadTotalBytes > downloadedBytes) {
+                (downloadTotalBytes - downloadedBytes) / downloadSpeedBps
+            } else -1L
+            Text(
+                buildString {
+                    append("Saving to Downloads/${ReceivedFiles.APP_FOLDER}/${ReceivedFiles.folderFor(mime, name)}")
+                    if (downloadTotalBytes > 0) append(" · $progress% · ${ReceivedFiles.formatBytes(downloadedBytes)} / ${ReceivedFiles.formatBytes(downloadTotalBytes)}")
+                    else if (downloadedBytes > 0) append(" · ${ReceivedFiles.formatBytes(downloadedBytes)}")
+                    if (downloadPaused) append(" · waiting for network")
+                    else {
+                        if (downloadSpeedBps > 0) append(" · ${ReceivedFiles.formatBytes(downloadSpeedBps)}/s")
+                        if (etaSeconds >= 0) append(" · ~${if (etaSeconds < 60) "${etaSeconds}s" else "${etaSeconds / 60}m ${etaSeconds % 60}s"} left")
+                    }
+                },
+                color = contentColor.copy(alpha = .75f), fontSize = 10.sp
+            )
         } else {
             Row(
                 Modifier
@@ -2759,20 +3082,23 @@ private fun GenericFileBubble(message: Message, onConsumed: () -> Unit, accent: 
                                 else -> ReceivedFiles.openExternally(context, uri, mime)
                             }
                         } ?: run {
+                            // Sender's local copy first; only receivers download from the server.
+                            val localSource = message.fileUrl?.takeIf { it.startsWith("content://") || it.startsWith("file://") }
                             val source = message.remoteFileUrl ?: message.fileUrl
-                            if (source?.startsWith("http") == true) {
-                                downloadId = ReceivedFiles.enqueue(context, message.messageId, source, name, mime)
-                                if (downloadId <= 0L) Toast.makeText(context, "Download could not start", Toast.LENGTH_SHORT).show()
-                            } else if (source != null && (source.startsWith("content://") || source.startsWith("file://"))) {
-                                val uri = Uri.parse(source)
+                            if (localSource != null) {
+                                val uri = Uri.parse(localSource)
                                 when {
                                     isPdf -> { localUri = uri; showPdf = true }
                                     isTextLikeFile(mime, name) -> { localUri = uri; showText = true }
                                     isInAppPreviewable(mime, name) -> { localUri = uri; showUniversal = true }
                                     else -> ReceivedFiles.openExternally(context, uri, mime)
                                 }
+                            } else if (source?.startsWith("http") == true) {
+                                downloadFailed = false
+                                downloadId = ReceivedFiles.enqueue(context, message.messageId, source, name, mime)
+                                if (downloadId <= 0L) Toast.makeText(context, "Download could not start", Toast.LENGTH_SHORT).show()
                             } else {
-                                Toast.makeText(context, "This file is already on your phone", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "This file is no longer available", Toast.LENGTH_SHORT).show()
                             }
                         }
                     },

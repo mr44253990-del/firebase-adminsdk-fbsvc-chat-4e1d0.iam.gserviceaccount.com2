@@ -121,10 +121,13 @@ object ReelEmbedPlayer {
 
     private val PROVIDERS = setOf("youtube", "tiktok", "vimeo", "dailymotion")
     private val COMMANDS = setOf("mute", "unmute", "play", "pause")
-    private val BRIDGE_EVENTS = setOf("ready", "playing", "paused", "error", "muted")
+    private val BRIDGE_EVENTS = setOf("ready", "playing", "paused", "error", "muted", "ended")
 
     /** Worker server-page URL for strategy 0; "" for unknown provider/id. */
-    fun serverPageUrl(provider: String, videoId: String, muted: Boolean, posterUrl: String): String {
+    fun serverPageUrl(
+        provider: String, videoId: String, muted: Boolean, posterUrl: String,
+        blur: Boolean = true, aspectRatio: Float = 0f, loop: Boolean = true
+    ): String {
         val p = provider.lowercase()
         if (p !in PROVIDERS || !videoId.matches(Regex("[A-Za-z0-9_-]{1,30}"))) return ""
         val builder = Uri.Builder()
@@ -136,6 +139,14 @@ object ReelEmbedPlayer {
             .appendQueryParameter("id", videoId)
             .appendQueryParameter("muted", if (muted) "1" else "0")
             .appendQueryParameter("autoplay", "1")
+            // v6.9: blurred fill on/off, intrinsic aspect, loop vs auto-scroll.
+            .appendQueryParameter("blur", if (blur) "1" else "0")
+            .appendQueryParameter("loop", if (loop) "1" else "0")
+        if (aspectRatio > 0f) {
+            builder.appendQueryParameter(
+                "ar", String.format(java.util.Locale.US, "%.4f", aspectRatio)
+            )
+        }
         if (posterUrl.startsWith("https://") && posterUrl.length <= 2048) {
             builder.appendQueryParameter("poster", posterUrl)
         }
@@ -211,10 +222,13 @@ object ReelEmbedPlayer {
                   } else if (ev === 'onStateChange') {
                     if (v === 1 || v === 'playing') send('playing');
                     else if (v === 2 || v === 'paused') send('paused');
+                    else if (v === 0 || v === 'ended') send('ended');
                   } else if (ev === 'playing' || ev === 'play') {
                     send('playing');
                   } else if (ev === 'paused' || ev === 'pause') {
                     send('paused');
+                  } else if (ev === 'ended' || ev === 'finish' || ev === 'end') {
+                    send('ended');
                   } else if (ev === 'onError' || ev === 'error') {
                     send('error', (o.info !== undefined) ? o.info : (o.code || o.data || ''));
                   } else if (ev === 'onMute' || ev === 'muteChange' || ev === 'volumechange') {
@@ -223,6 +237,7 @@ object ReelEmbedPlayer {
                 } else if (s) {
                   if (s === 'playing' || s === 'play') send('playing');
                   else if (s === 'paused' || s === 'pause') send('paused');
+                  else if (s === 'ended' || s === 'finish') send('ended');
                   else if (s === 'ready' || s === 'apiready') send('ready');
                 }
               });
@@ -343,6 +358,11 @@ fun ReelEmbedWebView(
     preload: Boolean,
     muted: Boolean,
     paused: Boolean = false,
+    blurEnabled: Boolean = true,
+    aspectRatio: Float = 0f,
+    loop: Boolean = true,
+    resumeNonce: Int = 0,
+    onEnded: () -> Unit = {},
     onPlayingChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -396,6 +416,7 @@ fun ReelEmbedWebView(
     val mutedState = rememberUpdatedState(muted)
     val pausedState = rememberUpdatedState(paused)
     val onPlayingChangedState = rememberUpdatedState(onPlayingChanged)
+    val onEndedState = rememberUpdatedState(onEnded)
 
     fun recordDiag(entry: String) {
         diagState.value = listOf(diagState.value, entry)
@@ -463,6 +484,12 @@ fun ReelEmbedWebView(
                 }
                 webViewRef.value?.let { syncDesiredState(it) }
             }
+            "ended" -> if (activeState.value) {
+                // Ended first so the caller's auto-resume logic sees the
+                // ended flag before the not-playing signal arrives.
+                onEndedState.value()
+                onPlayingChangedState.value(false)
+            }
             "error" -> advanceOrFail(generation, "error-${code.ifBlank { "?" }}")
             "paused" -> if (activeState.value) onPlayingChangedState.value(false)
             else -> Unit
@@ -511,6 +538,14 @@ fun ReelEmbedWebView(
         val webView = webViewRef.value ?: return@LaunchedEffect
         if (loadedKeyRef.value.isBlank()) return@LaunchedEffect
         syncDesiredState(webView)
+    }
+
+    // Force-play pulse (unexpected provider pause / app resume): re-sync the
+    // desired state without reloading the page.
+    LaunchedEffect(resumeNonce) {
+        if (resumeNonce <= 0) return@LaunchedEffect
+        val webView = webViewRef.value ?: return@LaunchedEffect
+        if (loadedKeyRef.value.isNotBlank()) syncDesiredState(webView)
     }
 
     // Bridge deadline. Restarts when the page becomes active (full active
@@ -705,7 +740,9 @@ fun ReelEmbedWebView(
                 },
                 update = { webView ->
                     webViewRef.value = webView
-                    val loadKey = "$identityKey|$reloadTick|$strategy"
+                    val loadKey = "$identityKey|$reloadTick|$strategy|" +
+                        "${if (blurEnabled) 1 else 0}|${if (loop) 1 else 0}|" +
+                        String.format(java.util.Locale.US, "%.3f", aspectRatio)
                     if (loadedKeyRef.value != loadKey && localUrlAllowed) {
                         loadedKeyRef.value = loadKey
                         generationRef.intValue += 1
@@ -726,7 +763,8 @@ fun ReelEmbedWebView(
                             strategy == ReelEmbedPlayer.STRATEGY_SERVER && parsed != null -> {
                                 val url = ReelEmbedPlayer.serverPageUrl(
                                     parsed.provider, parsed.videoId,
-                                    initialMuted, thumbnailUrl
+                                    initialMuted, thumbnailUrl,
+                                    blur = blurEnabled, aspectRatio = aspectRatio, loop = loop
                                 )
                                 if (url.isNotBlank()) webView.loadUrl(url)
                                 else advanceOrFail(generation, "bad-url")
@@ -744,6 +782,10 @@ fun ReelEmbedWebView(
                                     .replace("muted=1", "muted=${if (initialMuted) 1 else 0}")
                                 // Player-API opt-ins so the wrapper bridge can
                                 // hear Vimeo/Dailymotion events.
+                                if (effectiveProvider == "youtube" && loop && "loop=" !in frameUrl && parsed != null) {
+                                    frameUrl += (if ("?" in frameUrl) "&" else "?") +
+                                        "loop=1&playlist=${parsed.videoId}"
+                                }
                                 frameUrl = when (effectiveProvider) {
                                     "vimeo" -> if ("api=" in frameUrl) frameUrl
                                         else frameUrl + (if ("?" in frameUrl) "&" else "?") + "api=1"

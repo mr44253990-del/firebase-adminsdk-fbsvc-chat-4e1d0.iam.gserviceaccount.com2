@@ -4,7 +4,20 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
-## AI. Version 6.8.0 — Reels download/like/offline fix (2026-12-15)
+## AI. Version 6.9.0 — blur/black admin setting, embed rail hide, auto-scroll, no-approval, 10-day expiry, file progress, scan OCR, call auto-hide (2026-12-15)
+
+Worker API 62. Rakib phone screenshots: landscape TikTok blur fill + TikTok counts behind Convo rail + "More videos" end-screen.
+
+- **Blur/black:** app_config/reels {blurEnabled, expiryDays} realtime listener (ReelsConfig); admin switch in Admin Reels Library; off = black bars. Embed page blur/ar params, landscape box over blurred poster or black; native blurred thumbnail. Aspect stored embedWidth/Height at import (old posts: provider letterbox until re-import).
+- **Embed rail hide:** Convo like/comment/share/download rail only on native reels; embed = small ⋮ (Save/Open original/Copy/Share/Mute/Offline/Search/Report). TikTok/YT/Vimeo controls=1, tap overlay left 55% so provider rail/comments clickable. Embed download still legally excluded — Save/bookmark + Open original instead.
+- **Auto-scroll** top toggle (persisted), loop off + ended bridge/native STATE_ENDED -> next reel. **Auto-pause fix:** provider paused event no longer sets user pause; unexpected pause auto-resumes; lifecycle resume.
+- **No approval:** user/agent link direct publish (drip = speed only, first agent item instant), revive pending/rejected duplicates. **Expiry default 10 days**, admin chips 0/3/7/10/15/30/60, config authoritative for agent/user, prompt/curl updated.
+- **Files:** any type, honest 95 MiB cap preflight (storage Worker cap), sender+receiver %/speed/ETA (RTDB throttled, stale-safe), real cancel, download ETA + Retry, server file no longer deleted unless deleteDeliveredMedia. No resumable upload yet.
+- **Scan PDF:** pre-send sheet (preview/name/page count/Send/Save/Copy text), all pages kept, ML Kit OCR English/Latin only (Bengali unsupported).
+- **Call:** controls auto-hide 3s fade/slide, tap show, red End pill always; group call same.
+- 🔧 Admin: publish firestore.rules (additive expiresAfterDays/defaultExpiryDays), cron */15 still needed. 📱 Phone retest: blur toggle both ways, TikTok comment click + pager swipe, auto-scroll, file >95MB/cancel, scan OCR, call hide.
+
+## AH2. Version 6.8.0 — Reels download/like/offline fix (2026-12-15)
 
 Rakib-এর report: কিছু video download হয় না, Like দিলে video পাল্টে যায়,
 offline download হয় না। Audit-এ পাওয়া root cause ও fix:

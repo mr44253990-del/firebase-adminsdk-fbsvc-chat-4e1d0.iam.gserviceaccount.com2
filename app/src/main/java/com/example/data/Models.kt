@@ -166,6 +166,9 @@ data class Post(
     /** Link-import identity (v6.5): youtube | tiktok | vimeo | dailymotion. */
     val provider: String = "",
     val providerVideoId: String = "",
+    /** Embed intrinsic size from oEmbed (0 = unknown); drives aspect/blur layout (v6.9). */
+    val embedWidth: Int = 0,
+    val embedHeight: Int = 0,
     /** Allowlisted embed URL built from provider+id (see [ReelLinks.embedUrl]); never raw HTML. */
     val embedUrl: String = "",
     /** Original creator on the provider (attribution), e.g. "@someone" / channel name. */

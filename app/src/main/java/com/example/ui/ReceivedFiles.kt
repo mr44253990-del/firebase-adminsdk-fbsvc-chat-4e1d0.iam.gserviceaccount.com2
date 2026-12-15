@@ -166,6 +166,72 @@ object ReceivedFiles {
             .onFailure { Toast.makeText(ctx, "No app on this phone can open this file type", Toast.LENGTH_LONG).show() }
     }
 
+    /**
+     * v6.9.0: the sender's own local copy (content:// or file://), if it still exists.
+     * The sender bubble opens this instead of downloading its own file back. Returns
+     * null for remote URLs and for local copies that are gone. Call off the main thread.
+     */
+    fun localCopyUri(ctx: Context, source: String?): Uri? {
+        if (source.isNullOrBlank()) return null
+        return runCatching {
+            when {
+                source.startsWith("file://") -> {
+                    val uri = Uri.parse(source)
+                    val path = uri.path ?: return null
+                    if (java.io.File(path).exists()) uri else null
+                }
+                source.startsWith("content://") -> {
+                    val uri = Uri.parse(source)
+                    ctx.contentResolver.openFileDescriptor(uri, "r")?.use { uri }
+                }
+                else -> null
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Copies a local file (e.g. a fresh scan) into Downloads/Convo Chat/<type>/.
+     * MediaStore on Android 10+; direct public-Downloads write before that (may fail
+     * without the legacy storage permission — the caller reports that honestly).
+     * Call off the main thread. Returns true when the copy landed.
+     */
+    fun saveLocalFileToDownloads(ctx: Context, source: Uri, name: String, mime: String): Boolean = runCatching {
+        val safe = name.ifBlank { "file_${System.currentTimeMillis()}" }.replace(Regex("[\\/:*?\"<>|]"), "_").take(120)
+        val folder = folderFor(mime, safe)
+        val input = ctx.contentResolver.openInputStream(source) ?: return false
+        input.use { stream ->
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, safe)
+                    put(android.provider.MediaStore.Downloads.MIME_TYPE, mime.ifBlank { "application/octet-stream" })
+                    put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/$APP_FOLDER/$folder")
+                    put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = ctx.contentResolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
+                val out = ctx.contentResolver.openOutputStream(uri) ?: return false
+                out.use { stream.copyTo(it) }
+                values.clear()
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                ctx.contentResolver.update(uri, values, null, null)
+                true
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "$APP_FOLDER/$folder")
+                if (!dir.exists() && !dir.mkdirs()) return false
+                java.io.File(dir, safe).outputStream().use { stream.copyTo(it) }
+                true
+            }
+        }
+    }.getOrDefault(false)
+
+    /** "12.3 MB" style label shared by the download/upload bubbles. */
+    fun formatBytes(bytes: Long): String = when {
+        bytes <= 0 -> "0 B"
+        bytes < 1024 -> "$bytes B"
+        bytes < 1024 * 1024 -> String.format(java.util.Locale.US, "%.0f KB", bytes / 1024.0)
+        else -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    }
+
     fun share(ctx: Context, uri: Uri, mime: String) {
         val intent = Intent(Intent.ACTION_SEND).setType(mime.ifBlank { "*/*" }).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         runCatching { ctx.startActivity(Intent.createChooser(intent, "Share file").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }

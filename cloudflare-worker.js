@@ -12,10 +12,10 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 61;
+const WORKER_API_VERSION = 62;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
-const WORKER_RELEASE = "6.7.0";
+const WORKER_RELEASE = "6.9.0";
 
 // Optional extra data forwarded to the device (rich image notifications, group calls, …).
 const PUSH_EXTRA_KEYS = ["imageUrl", "roomId", "groupId", "groupName", "memberIds", "videoCall", "probeId", "chatId", "previewKind", "recipientUid"];
@@ -1507,7 +1507,15 @@ ${webProfileUrl
         const dripPerHour = Math.max(0, Math.min(600, Number(payload.dripPerHour || 0)));
         const category = String(payload.category || "").trim().slice(0, 40);
         const postEverywhere = payload.postEverywhere === true;
-        const expiryMonths = [0,1,2,3].includes(Number(payload.expiryMonths)) ? Number(payload.expiryMonths) : 0;
+        // Expiry (v6.9): explicit expiryDays wins, legacy expiryMonths*30 next,
+        // otherwise the admin-configured default from app_config/reels.
+        const reelsCfg = await reelsConfig(env);
+        const expiryDays = payload.expiryDays !== undefined && payload.expiryDays !== null && payload.expiryDays !== ""
+            && Number.isFinite(Number(payload.expiryDays))
+          ? normalizeExpiryDays(payload.expiryDays, reelsCfg.expiryDays)
+          : (payload.expiryMonths !== undefined && payload.expiryMonths !== null && payload.expiryMonths !== ""
+              && [0,1,2,3].includes(Number(payload.expiryMonths))
+              ? Number(payload.expiryMonths) * 30 : reelsCfg.expiryDays);
         const profile = await firestoreGet(env, `users/${caller.sub}`).catch(() => null) || {};
         const publisher = { uid: caller.sub, name: String(profile.name || "Convo Admin").slice(0, 80), pic: String(profile.profileImageUrl || "").slice(0, 600) };
         const now = Date.now();
@@ -1517,7 +1525,7 @@ ${webProfileUrl
             const item = await buildReelQueueItem(env, url, {
               status: "queued", publishAt: now + index * intervalMs, category, postEverywhere,
               importedBy: caller.sub, submittedBy: "", submittedByName: "", publisher,
-              expiresAfterMonths: expiryMonths
+              expiresAfterDays: expiryDays
             });
             if (!item) return { url, status: "invalid", reason: "Not a YouTube/TikTok/Vimeo/Dailymotion video link" };
             const created = await fsCreateOnly(env, `reel_import_queue/${item.id}`, item);
@@ -1540,11 +1548,13 @@ ${webProfileUrl
           }
         });
         const count = s => results.filter(r => r.status === s).length;
-        return jsonResponse({ success: true, apiVersion: WORKER_API_VERSION, dripPerHour, results,
+        return jsonResponse({ success: true, apiVersion: WORKER_API_VERSION, dripPerHour, expiryDays, results,
           summary: { published: count("published"), queued: count("queued"), duplicate: count("duplicate"), invalid: count("invalid") } });
       }
 
-      // Any signed-in user may suggest a link; it lands as pending_review for the admin.
+      // Any signed-in user may submit a link; v6.9 publishes it immediately (no
+      // approval step), owned by the admin publisher with submittedBy = the user.
+      // Banned accounts and the 10/day cap still apply; expiry comes from config.
       if (path === "/reels/submit") {
         const url = String(payload.url || payload.text || "").trim().slice(0, 2048);
         if (!url) return jsonResponse({ error: "url required" }, 400);
@@ -1555,15 +1565,38 @@ ${webProfileUrl
         }
         const profile = await firestoreGet(env, `users/${caller.sub}`).catch(() => null) || {};
         if (profile.banned === true) return jsonResponse({ error: "Account banned" }, 403);
+        const [reelsCfg, adminUid] = await Promise.all([reelsConfig(env), agentAdminUid(env)]);
+        const adminProfile = adminUid ? await firestoreGet(env, `users/${adminUid}`).catch(() => null) || {} : {};
+        const publisher = { uid: adminUid, name: String(adminProfile.name || "Convo Admin").slice(0, 80),
+          pic: String(adminProfile.profileImageUrl || "").slice(0, 600) };
+        const now = Date.now();
         const item = await buildReelQueueItem(env, url, {
-          status: "pending_review", publishAt: 0, category: "", postEverywhere: false,
+          status: "queued", publishAt: now, category: "", postEverywhere: false,
           importedBy: "", submittedBy: caller.sub,
-          submittedByName: String(profile.name || "Convo user").slice(0, 80), publisher: null
+          submittedByName: String(profile.name || "Convo user").slice(0, 80), publisher,
+          expiresAfterDays: reelsCfg.expiryDays
         }).catch(() => null);
         if (!item) return jsonResponse({ error: "That link is not a supported YouTube/TikTok/Vimeo/Dailymotion video" }, 400);
         const created = await fsCreateOnly(env, `reel_import_queue/${item.id}`, item);
-        if (!created) return jsonResponse({ success: true, status: "duplicate", id: item.id, message: "Already in the library or waiting for review" });
-        return jsonResponse({ success: true, status: "pending_review", id: item.id, message: "Sent for approval" });
+        if (!created) {
+          const existing = await firestoreGet(env, `reel_import_queue/${item.id}`).catch(() => null);
+          if (existing && (existing.status === "pending_review" || existing.status === "rejected")) {
+            // Revive a legacy pending/rejected item and publish it now.
+            await fsPatch(env, `reel_import_queue/${item.id}`,
+              { ...item, createdAt: Number(existing.createdAt || now), updatedAt: now });
+          } else {
+            return jsonResponse({ success: true, status: "duplicate", id: item.id, message: "Already in the library" });
+          }
+        }
+        try {
+          const outcome = await publishReelItem(env, item, Date.now(), publisher);
+          return jsonResponse({ success: true, status: outcome, id: item.id, expiryDays: reelsCfg.expiryDays,
+            message: outcome === "published" ? "Published" : "Already in the library" });
+        } catch (_) {
+          // Item stays "queued" with publishAt=now, so the drip cron retries it.
+          return jsonResponse({ success: true, status: "queued", id: item.id, expiryDays: reelsCfg.expiryDays,
+            message: "Publishing soon" });
+        }
       }
 
       if (path === "/admin/reels/queue/list") {
@@ -1588,12 +1621,22 @@ ${webProfileUrl
         if (item.status === "published") return jsonResponse({ success: true, status: "duplicate", id });
         const profile = await firestoreGet(env, `users/${caller.sub}`).catch(() => null) || {};
         const publisher = { uid: caller.sub, name: String(profile.name || "Convo Admin").slice(0, 80), pic: String(profile.profileImageUrl || "").slice(0, 600) };
-        // Approving may override category / postEverywhere from the admin UI.
+        // Approving may override category / postEverywhere / expiry from the admin UI.
+        const approveExpiryDays = payload.expiryDays !== undefined && payload.expiryDays !== null && payload.expiryDays !== ""
+            && Number.isFinite(Number(payload.expiryDays))
+          ? normalizeExpiryDays(payload.expiryDays, 0)
+          : (payload.expiryMonths !== undefined && payload.expiryMonths !== null && payload.expiryMonths !== ""
+              && [0,1,2,3].includes(Number(payload.expiryMonths))
+              ? Number(payload.expiryMonths) * 30
+              : (item.expiresAfterDays !== undefined && item.expiresAfterDays !== null && item.expiresAfterDays !== ""
+                  ? normalizeExpiryDays(item.expiresAfterDays, 0)
+                  : ([0,1,2,3].includes(Number(item.expiresAfterMonths)) ? Number(item.expiresAfterMonths) * 30 : 0)));
         const merged = { ...item, id,
           category: payload.category !== undefined ? String(payload.category || "").slice(0, 40) : String(item.category || ""),
           postEverywhere: payload.postEverywhere !== undefined ? payload.postEverywhere === true : item.postEverywhere === true,
-          expiresAfterMonths: payload.expiryMonths !== undefined && [0,1,2,3].includes(Number(payload.expiryMonths))
-            ? Number(payload.expiryMonths) : Number(item.expiresAfterMonths || 0) };
+          expiresAfterDays: approveExpiryDays,
+          expiresAfterMonths: approveExpiryDays > 0 && approveExpiryDays % 30 === 0 && approveExpiryDays <= 90
+            ? approveExpiryDays / 30 : 0 };
         const outcome = await publishReelItem(env, merged, Date.now(), publisher);
         return jsonResponse({ success: true, status: outcome, id });
       }
@@ -3836,9 +3879,13 @@ async function fetchWithTimeout(url, options = {}, ms = 8000) {
  * Public reel embed page (v6.5.3)
  *
  *   GET /embed/reel?provider=tiktok|youtube|vimeo|dailymotion&id=VIDEO_ID
- *                  &muted=0|1&autoplay=0|1&loop=0|1&poster=<https-url>
+ *                  &muted=0|1&autoplay=0|1&loop=0|1&blur=0|1&ar=<w/h>&poster=<https-url>
  *
- * Defaults: muted=1 (autoplay-safe; unmute via command), autoplay=1, loop=1.
+ * Defaults: muted=1 (autoplay-safe; unmute via command), autoplay=1, loop=1, blur=1.
+ * Provider controls are ON (v6.9) so the player's own UI is clickable. ar is the
+ * video width/height ratio: landscape (ar>1.05) gets a centered width:100% box at
+ * that aspect-ratio over a blurred-poster (blur=1) or black (blur=0) backdrop;
+ * portrait/no ar stays full-frame (black body when blur=0, gradient/poster else).
  * An invalid poster is dropped, never reflected; invalid provider/id -> 400.
  *
  * Bridge out (page -> Android): every state change is sent three ways —
@@ -3891,9 +3938,9 @@ function reelEmbedFrameSrc(provider, id, muted, autoplay, loop) {
   switch (provider) {
     // YouTube is built by the IFrame API (host youtube-nocookie); no static src.
     case "tiktok":
-      return `https://www.tiktok.com/player/v1/${id}?autoplay=${a}&muted=${m}&loop=${l}&controls=0&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0&native_context_menu=0`;
+      return `https://www.tiktok.com/player/v1/${id}?autoplay=${a}&muted=${m}&loop=${l}&controls=1&progress_bar=1&play_button=1&volume_control=1&fullscreen_button=0&timestamp=0&description=1&music_info=1&rel=0&native_context_menu=0`;
     case "vimeo":
-      return `https://player.vimeo.com/video/${id}?autoplay=${a}&muted=${m}&playsinline=1&loop=${l}&controls=0&title=0&byline=0&portrait=0&dnt=1`;
+      return `https://player.vimeo.com/video/${id}?autoplay=${a}&muted=${m}&playsinline=1&loop=${l}&controls=1&title=0&byline=0&portrait=0&dnt=1`;
     case "dailymotion":
       return `https://www.dailymotion.com/embed/video/${id}?autoplay=${a}&mute=${m}&playsinline=1&queue-enable=false&sharing-enable=false`;
     default: return "";
@@ -4009,10 +4056,14 @@ function reelEmbedPage(request, url) {
   const muted = reelEmbedFlag(url.searchParams.get("muted"), true);
   const autoplay = reelEmbedFlag(url.searchParams.get("autoplay"), true);
   const loop = reelEmbedFlag(url.searchParams.get("loop"), true);
+  const blur = reelEmbedFlag(url.searchParams.get("blur"), true);
+  const arRaw = Number(url.searchParams.get("ar"));
+  const ar = Number.isFinite(arRaw) && arRaw > 0 ? Math.min(10, Math.max(0.1, arRaw)) : 0;
+  const landscape = ar > 1.05;
   const poster = reelEmbedPoster(url.searchParams.get("poster"));
   const label = reelLabel(provider);
   const originalUrl = reelEmbedOriginalUrl(provider, id);
-  const cfg = JSON.stringify({ provider, id, muted, autoplay, loop }).replace(/</g, "\\u003c");
+  const cfg = JSON.stringify({ provider, id, muted, autoplay, loop, blur, landscape, ar: landscape ? ar : 0 }).replace(/</g, "\\u003c");
   const playerHtml = provider === "youtube"
     ? `<div id="yt-player"></div>`
     : `<iframe id="player-frame" src="${escapeHtml(reelEmbedFrameSrc(provider, id, muted, autoplay, loop))}" title="${escapeHtml(label)} video player" allow="autoplay; encrypted-media; picture-in-picture; fullscreen; accelerometer; gyroscope; clipboard-write; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
@@ -4025,10 +4076,17 @@ function reelEmbedPage(request, url) {
 *{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}
 body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#f4f1ff;
 background:linear-gradient(160deg,#2a1454 0%,#12294d 55%,#3d1050 100%)}
+body.no-blur{background:#000}
 #stage{position:fixed;inset:0}
+#stage.landscape{display:flex;align-items:center;justify-content:center;background:#000}
+#stage.landscape.blur{background:linear-gradient(160deg,#2a1454 0%,#12294d 55%,#3d1050 100%)}
 #poster{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.6;transition:opacity .45s ease}
+#stage.landscape.blur #poster{opacity:1;filter:blur(40px) brightness(.6);transform:scale(1.15)}
+#stage.no-blur #poster,#stage.no-blur #art{display:none}
 #art{position:absolute;inset:0;display:grid;place-items:center;font-size:96px;color:rgba(255,255,255,.16)}
 #player-slot{position:absolute;inset:0}
+#stage.landscape #player-slot{position:relative;inset:auto;width:100%;aspect-ratio:var(--ar) / 1;flex:none;z-index:1}
+#loading,#big-play,#banner{z-index:2}
 #player-slot iframe,#yt-player{position:absolute;inset:0;width:100%;height:100%;border:0}
 #loading{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;gap:10px;align-items:center;
 background:rgba(16,10,38,.72);border:1px solid rgba(255,255,255,.2);border-radius:999px;padding:10px 18px;font-size:14px}
@@ -4044,8 +4102,8 @@ background:rgba(16,10,38,.85);border:1px solid rgba(255,255,255,.22);border-radi
 font-size:13px;text-decoration:none;cursor:pointer}
 #banner a{background:rgba(255,255,255,.14)}
 @media (prefers-reduced-motion:reduce){.spinner{animation:none}#poster{transition:none}}
-</style></head><body>
-<div id="stage">
+</style></head><body class="${blur ? "blur" : "no-blur"}">
+<div id="stage" class="${landscape ? "landscape" : "portrait"} ${blur ? "blur" : "no-blur"}"${landscape ? ` style="--ar:${ar.toFixed(4)}"` : ""}>
 ${poster ? `<img id="poster" src="${escapeHtml(poster)}" alt="" referrerpolicy="no-referrer">` : `<div id="art" aria-hidden="true">&#9654;</div>`}
 <div id="player-slot">${playerHtml}</div>
 <div id="loading"><span class="spinner"></span><span id="loading-text">Loading ${escapeHtml(label)}&hellip;</span></div>
@@ -4078,7 +4136,7 @@ function noteMuted(m,force){
 }
 function showBanner(msg){bannerText.textContent=msg;banner.hidden=false;}
 function hideBanner(){banner.hidden=true;}
-function fadePoster(){if(posterEl)posterEl.style.opacity="0";}
+function fadePoster(){if(posterEl&&!(CFG.landscape&&CFG.blur))posterEl.style.opacity="0";}
 function onReady(extra){
   var first=!state.ready;state.ready=true;loadingEl.style.display="none";
   if(first)emit("ready",extra);
@@ -4248,7 +4306,7 @@ if(frame){
 if(CFG.provider==="youtube"){
   window.onYouTubeIframeAPIReady=function(){
     var vars={autoplay:CFG.autoplay?1:0,mute:CFG.muted?1:0,playsinline:1,rel:0,
-      controls:0,fs:0,modestbranding:1,iv_load_policy:3};
+      controls:1,fs:0,modestbranding:1,iv_load_policy:3};
     if(CFG.loop){vars.loop=1;vars.playlist=CFG.id;}
     ytPlayer=new window.YT.Player("yt-player",{
       host:"https://www.youtube-nocookie.com",videoId:CFG.id,playerVars:vars,
@@ -4295,7 +4353,7 @@ if(CFG.provider==="youtube"){
     f.setAttribute("referrerpolicy","strict-origin-when-cross-origin");
     f.src="https://www.youtube-nocookie.com/embed/"+encodeURIComponent(CFG.id)+
       "?autoplay="+(CFG.autoplay?1:0)+"&mute="+(CFG.muted?1:0)+
-      "&playsinline=1&rel=0&controls=0&enablejsapi=1&origin="+encodeURIComponent(window.location.origin);
+      "&playsinline=1&rel=0&controls=1&enablejsapi=1&origin="+encodeURIComponent(window.location.origin);
     f.addEventListener("load",function(){
       emit("loaded",{code:"iframe"});
       postToFrame(JSON.stringify({event:"listening",id:"convo-reel",channel:"widget"}),"https://www.youtube-nocookie.com");
@@ -4453,8 +4511,8 @@ async function handleAgentApi(request, env, ctx, url, path) {
       if (!links.length) return jsonResponse({ success: false, error: "Send JSON: {\"links\":[\"https://www.tiktok.com/@user/video/123\", ...]} (max 20 per request)" }, 400);
       const rate = await agentRate(env, keyId, key, "reels", links.length);
       if (!rate.ok) { await audit("agent_reels", 429, rate.error); return jsonResponse({ success: false, error: rate.error, code: "RATE_LIMIT", remainingToday: rate.remainingToday }, 429); }
-      const expiryMonths = [0,1,2,3].includes(Number(payload.expiryMonths)) ? Number(payload.expiryMonths)
-        : ([0,1,2,3].includes(Number(key.defaultExpiryMonths)) ? Number(key.defaultExpiryMonths) : 2);
+      // Config expiry is authoritative for agents (v6.9): payload/key expiry is ignored.
+      const expiryDays = (await reelsConfig(env)).expiryDays;
       const dripPerHour = Math.max(0, Math.min(60, Number(payload.dripPerHour ?? 20)));
       const category = String(payload.category || "funny").trim().slice(0, 40);
       const adminUid = await agentAdminUid(env);
@@ -4462,6 +4520,8 @@ async function handleAgentApi(request, env, ctx, url, path) {
       const publisher = { uid: adminUid, name: String(profile.name || "Convo Admin").slice(0, 80), pic: String(profile.profileImageUrl || "").slice(0, 600) };
       const now = Date.now();
       const intervalMs = dripPerHour > 0 ? Math.round(3600000 / dripPerHour) : 0;
+      // First accepted item publishes immediately even when dripping; rest stagger.
+      let firstPublishClaimed = false;
       const results = await mapLimit(links, 5, async (link, index) => {
         try {
           const parsed = reelParse(link);
@@ -4470,12 +4530,21 @@ async function handleAgentApi(request, env, ctx, url, path) {
           const item = await buildReelQueueItem(env, link, {
             status: "queued", publishAt: now + index * intervalMs, category, postEverywhere: false,
             importedBy: `agent:${keyId}`, submittedBy: "", submittedByName: label, publisher,
-            expiresAfterMonths: expiryMonths
+            expiresAfterDays: expiryDays
           });
           if (!item) return { url: link, status: "rejected", reason: "Could not validate this video (private, deleted, or bad link)" };
           const created = await fsCreateOnly(env, `reel_import_queue/${item.id}`, item);
-          if (!created) return { url: link, status: "duplicate", id: item.id, provider: item.provider, title: item.title };
-          if (dripPerHour <= 0) {
+          if (!created) {
+            const existing = await firestoreGet(env, `reel_import_queue/${item.id}`).catch(() => null);
+            if (existing && (existing.status === "pending_review" || existing.status === "rejected")) {
+              await fsPatch(env, `reel_import_queue/${item.id}`,
+                { ...item, createdAt: Number(existing.createdAt || now), updatedAt: now });
+            } else {
+              return { url: link, status: "duplicate", id: item.id, provider: item.provider, title: item.title };
+            }
+          }
+          if (dripPerHour <= 0 || !firstPublishClaimed) {
+            firstPublishClaimed = true;
             const outcome = await publishReelItem(env, item, Date.now(), publisher);
             return { url: link, status: outcome, id: item.id, provider: item.provider, title: item.title };
           }
@@ -4489,11 +4558,11 @@ async function handleAgentApi(request, env, ctx, url, path) {
       if (accepted > 0) {
         await fsPatch(env, `agentKeys/${keyId}`, { lastUsedAt: now, totalPosts: Number(key.totalPosts || 0) + accepted }).catch(() => null);
       } else touch();
-      await audit("agent_reels", 200, `${accepted} accepted, ${count("duplicate")} duplicate, ${count("rejected")} rejected, expiry ${expiryMonths}mo, drip ${dripPerHour}/h`,
+      await audit("agent_reels", 200, `${accepted} accepted, ${count("duplicate")} duplicate, ${count("rejected")} rejected, expiry ${expiryDays}d, drip ${dripPerHour}/h`,
         { accepted, duplicate: count("duplicate"), rejected: count("rejected"), provider: [...new Set(results.map(r => r.provider).filter(Boolean))].join(",") });
       return jsonResponse({ success: true, apiVersion: WORKER_API_VERSION, results,
         summary: { accepted, published: count("published"), queued: count("queued"), duplicate: count("duplicate"), rejected: count("rejected") },
-        expiryMonths, dripPerHour, reelsRemainingToday: rate.reelsRemainingToday });
+        expiryDays, dripPerHour, reelsRemainingToday: rate.reelsRemainingToday });
     }
 
     if (path === "/agent/call-admin" && request.method === "POST") {
@@ -4612,9 +4681,9 @@ function reelParse(raw) {
 function reelEmbedUrl(provider, videoId) {
   if (!/^[A-Za-z0-9_-]{1,30}$/.test(videoId || "")) return "";
   switch (provider) {
-    case "youtube": return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&mute=1&playsinline=1&rel=0&enablejsapi=1`;
-    case "tiktok": return `https://www.tiktok.com/player/v1/${videoId}?autoplay=1&muted=1&controls=0&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0`;
-    case "vimeo": return `https://player.vimeo.com/video/${videoId}?autoplay=1&muted=1&playsinline=1&loop=1`;
+    case "youtube": return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&mute=1&playsinline=1&rel=0&controls=1&enablejsapi=1`;
+    case "tiktok": return `https://www.tiktok.com/player/v1/${videoId}?autoplay=1&muted=1&controls=1&progress_bar=1&play_button=1&volume_control=1&fullscreen_button=0&timestamp=0&description=1&music_info=1&rel=0`;
+    case "vimeo": return `https://player.vimeo.com/video/${videoId}?autoplay=1&muted=1&playsinline=1&loop=1&controls=1`;
     case "dailymotion": return `https://www.dailymotion.com/embed/video/${videoId}?autoplay=1&mute=1&playsinline=1`;
     default: return "";
   }
@@ -4636,6 +4705,29 @@ async function reelOEmbed(parsed) {
     if (!r.ok) return null;
     return await r.json().catch(() => null);
   } catch (_) { return null; }
+}
+/** Clamp an expiry-days value to 0..365 (0 = never expires); fallback when unusable. */
+function normalizeExpiryDays(value, fallback = 10) {
+  if (value === undefined || value === null || value === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(365, Math.round(n)));
+}
+let __reelsCfgCache = null;
+/**
+ * Admin reels settings from app_config/reels (v6.9), short-cached like the flagship
+ * auth config: blurEnabled (default true) for the embed backdrop, expiryDays
+ * (default 10, clamp 0..365, 0 = never) applied to newly published reels.
+ */
+async function reelsConfig(env) {
+  if (__reelsCfgCache && Date.now() - __reelsCfgCache.at <= 60000) return __reelsCfgCache.value;
+  const f = await firestoreGet(env, "app_config/reels").catch(() => null) || {};
+  const value = {
+    blurEnabled: !(f.blurEnabled === false || f.blurEnabled === 0 || f.blurEnabled === "false"),
+    expiryDays: normalizeExpiryDays(f.expiryDays, 10)
+  };
+  __reelsCfgCache = { at: Date.now(), value };
+  return value;
 }
 /** Canonicalize + enrich one link into a reel_import_queue doc, or null when invalid. */
 async function buildReelQueueItem(env, rawUrl, opts) {
@@ -4663,6 +4755,14 @@ async function buildReelQueueItem(env, rawUrl, opts) {
   const title = String(meta?.title || "").trim().slice(0, 300)
     || (parsed.provider === "tiktok" ? (authorName ? `${authorName} on TikTok` : "TikTok video") : `${reelLabel(parsed.provider)} video`);
   const thumbnail = /^https:\/\//i.test(String(meta?.thumbnail_url || "")) ? String(meta.thumbnail_url).slice(0, 1000) : "";
+  // oEmbed embed dimensions (where the provider reports them) drive the app's
+  // landscape/portrait embed layout (ar = embedWidth/embedHeight).
+  const dim = v => { const n = Math.round(Number(v)); return Number.isFinite(n) && n > 0 ? Math.min(10000, n) : 0; };
+  const embedWidth = dim(meta?.width);
+  const embedHeight = dim(meta?.height);
+  const expiresAfterDays = opts.expiresAfterDays !== undefined && opts.expiresAfterDays !== null && opts.expiresAfterDays !== ""
+    ? normalizeExpiryDays(opts.expiresAfterDays, 0)
+    : ([0,1,2,3].includes(Number(opts.expiresAfterMonths)) ? Number(opts.expiresAfterMonths) * 30 : 0);
   const now = Date.now();
   const tags = ["imported", "reel", parsed.provider];
   if (opts.category) tags.push(opts.category.toLowerCase().replace(/\s+/g, "-").slice(0, 40));
@@ -4676,6 +4776,7 @@ async function buildReelQueueItem(env, rawUrl, opts) {
     title, authorName,
     authorUrl: /^https:\/\//i.test(String(meta?.author_url || "")) ? String(meta.author_url).slice(0, 600) : "",
     thumbnailUrl: thumbnail,
+    embedWidth, embedHeight,
     category: opts.category || "",
     tags,
     postEverywhere: opts.postEverywhere === true,
@@ -4691,7 +4792,10 @@ async function buildReelQueueItem(env, rawUrl, opts) {
     senderId: opts.publisher?.uid || "",
     senderName: opts.publisher?.name || "",
     senderProfilePic: opts.publisher?.pic || "",
-    expiresAfterMonths: [0,1,2,3].includes(Number(opts.expiresAfterMonths)) ? Number(opts.expiresAfterMonths) : 0
+    expiresAfterDays,
+    // Legacy mirror for older readers; publishReelItem prefers expiresAfterDays.
+    expiresAfterMonths: expiresAfterDays > 0 && expiresAfterDays % 30 === 0 && expiresAfterDays <= 90
+      ? expiresAfterDays / 30 : 0
   };
 }
 function reelSearchKeywords(item) {
@@ -4718,6 +4822,12 @@ async function fsCreateOnly(env, path, data) {
  * views survive. Returns "published" | "duplicate".
  */
 async function publishReelItem(env, item, now, publisher) {
+  // Expiry: expiresAfterDays (v6.9) wins; legacy queue items fall back to months*30.
+  const expiresAfterDays = item.expiresAfterDays !== undefined && item.expiresAfterDays !== null
+      && item.expiresAfterDays !== "" && Number.isFinite(Number(item.expiresAfterDays))
+    ? normalizeExpiryDays(item.expiresAfterDays, 0)
+    : ([0,1,2,3].includes(Number(item.expiresAfterMonths)) ? Number(item.expiresAfterMonths) * 30 : 0);
+  const dim = v => { const n = Math.round(Number(v)); return Number.isFinite(n) && n > 0 ? Math.min(10000, n) : 0; };
   const post = {
     senderId: item.senderId || publisher?.uid || "",
     senderName: item.senderName || publisher?.name || "Convo Admin",
@@ -4735,6 +4845,8 @@ async function publishReelItem(env, item, now, publisher) {
     authorName: item.authorName || "",
     authorUrl: item.authorUrl || "",
     thumbnailUrl: item.thumbnailUrl || "",
+    embedWidth: dim(item.embedWidth),
+    embedHeight: dim(item.embedHeight),
     category: item.category || "",
     submittedBy: item.submittedBy || "",
     isAdminReel: true,
@@ -4749,8 +4861,8 @@ async function publishReelItem(env, item, now, publisher) {
     taggedUserIds: [],
     feeling: "", backgroundStyle: "glass", textAnimation: "none",
     r2ObjectKeys: [],
-    expiresAt: Number(item.expiresAfterMonths || 0) > 0
-      ? now + Number(item.expiresAfterMonths) * 30 * 24 * 60 * 60 * 1000 : 0,
+    expiresAfterDays,
+    expiresAt: expiresAfterDays > 0 ? now + expiresAfterDays * 24 * 60 * 60 * 1000 : 0,
     searchKeywords: reelSearchKeywords(item),
     mediaReactions: {},
     autoGenerated: false, autoPostType: ""
@@ -4759,7 +4871,10 @@ async function publishReelItem(env, item, now, publisher) {
   await fsPatch(env, `reel_import_queue/${item.id}`, {
     status: "published", publishedAt: now, updatedAt: now, postId: item.id,
     category: post.category, postEverywhere: post.postEverywhere,
-    expiresAfterMonths: Number(item.expiresAfterMonths || 0)
+    embedWidth: post.embedWidth, embedHeight: post.embedHeight,
+    expiresAfterDays,
+    expiresAfterMonths: expiresAfterDays > 0 && expiresAfterDays % 30 === 0 && expiresAfterDays <= 90
+      ? expiresAfterDays / 30 : 0
   }).catch(() => null);
   return created ? "published" : "duplicate";
 }

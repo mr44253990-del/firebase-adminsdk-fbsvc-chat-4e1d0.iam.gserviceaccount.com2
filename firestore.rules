@@ -388,9 +388,12 @@ service cloud.firestore {
           'title', 'authorName', 'authorUrl', 'thumbnailUrl', 'category', 'tags',
           'postEverywhere', 'status', 'publishAt', 'createdAt', 'updatedAt',
           'publishedAt', 'importedBy', 'submittedBy', 'submittedByName',
-          'senderId', 'senderName', 'senderProfilePic', 'expiresAfterMonths'
+          'senderId', 'senderName', 'senderProfilePic', 'expiresAfterMonths', 'expiresAfterDays'
         ])
-        && request.resource.data.get('expiresAfterMonths', 0) in [0, 1, 2, 3]);
+        && request.resource.data.get('expiresAfterMonths', 0) in [0, 1, 2, 3]
+        && request.resource.data.get('expiresAfterDays', 10) is int
+        && request.resource.data.get('expiresAfterDays', 10) >= 0
+        && request.resource.data.get('expiresAfterDays', 10) <= 365);
       allow update, delete: if staffCan('posts');
     }
 
@@ -463,7 +466,7 @@ service cloud.firestore {
         && request.resource.data.keys().hasOnly([
           'label', 'keyHash', 'scopes', 'enabled', 'createdAt', 'updatedAt',
           'lastUsedAt', 'revokedAt', 'expiresAt', 'totalPosts',
-          'defaultExpiryMonths', 'perMinute', 'reelsPerDay', 'callsPerDay'
+          'defaultExpiryMonths', 'defaultExpiryDays', 'perMinute', 'reelsPerDay', 'callsPerDay'
         ])
         && request.resource.data.keyHash is string
         && request.resource.data.keyHash.size() == 64

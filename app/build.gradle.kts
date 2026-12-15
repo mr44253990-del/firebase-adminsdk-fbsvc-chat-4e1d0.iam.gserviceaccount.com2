@@ -17,8 +17,8 @@ android {
     applicationId = "com.ebchat"
     minSdk = 24
     targetSdk = 36
-    versionCode = 85
-    versionName = "6.8.0"
+    versionCode = 86
+    versionName = "6.9.0"
 
     // Convo Chat is distributed as a single modern 64-bit APK. This excludes
     // armeabi-v7a/x86/x86_64 native libraries pulled in by WebRTC/Media3.
@@ -96,6 +96,9 @@ dependencies {
   implementation(libs.androidx.camera.view)
   implementation(libs.mlkit.barcode.scanning)
   implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
+  // v6.9.0 scan OCR ("Copy text" in the pre-send sheet). Latin/English script only —
+  // ML Kit has no Bengali recognizer. Unbundled: the model comes via Play services.
+  implementation("com.google.android.gms:play-services-mlkit-text-recognition:16.0.1")
   implementation(libs.zxing.core)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)

@@ -1,6 +1,11 @@
 # Rules Publish Guide — v6.3.0 (বাংলা, ধাপে ধাপে)
 
 
+> **v6.9.0 note:** additive — `expiresAfterDays` (0–365) queue create-এ,
+> `defaultExpiryDays` agentKeys-এ। `app_config/reels` (blur/expiry setting)
+> আগের generic app_config rule-এই চলে (signed-in read, admin write) —
+> আলাদা rule লাগে না। Worker API 62।
+>
 > **v6.7.0 note:** `firestore.rules`-এ additive agent collection যোগ হয়েছে —
 > `agentKeys` (শুধু hash, admin-only), `agentAuditLog` (admin read-only),
 > `agentCallRequests`, `agentThreads/messages`। Worker দিয়ে Agent API rules

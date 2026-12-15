@@ -44,13 +44,17 @@ fun OutgoingUploadBubble(
     val progress by animateFloatAsState(upload.percent / 100f, tween(300), label = "upload_progress")
     val danger = Color(0xFFE53935)
     val statusText = when {
-        upload.failed -> "Not sent · ${upload.error.take(70).ifBlank { "network error" }}"
+        upload.failed -> "Not sent · ${upload.error.take(90).ifBlank { "network error" }}"
         upload.percent >= 100 -> "Finishing…"
+        // v6.9.0 honesty: unknown size has no real percent. Say so (and that the
+        // 95 MB cap still applies) instead of sitting on a frozen "Preparing · 0%".
+        upload.totalBytes <= 0L -> "Sending… size unknown / সাইজ জানা যায়নি · 95 MB limit applies"
         upload.percent <= 0 -> "Preparing · ${uploadFormatBytes(upload.totalBytes)}"
         else -> buildString {
             append("${upload.percent}%")
+            if (upload.sentBytes > 0) append(" · ${uploadFormatBytes(upload.sentBytes)} / ${uploadFormatBytes(upload.totalBytes)}")
+            else append(" · ${uploadFormatBytes(upload.totalBytes)}")
             if (upload.etaSeconds >= 0) append(" · ${uploadFormatEta(upload.etaSeconds)} left")
-            if (upload.totalBytes > 0) append(" · ${uploadFormatBytes(upload.totalBytes)}")
         }
     }
     Box(Modifier.fillMaxWidth().padding(vertical = 2.dp), contentAlignment = Alignment.CenterEnd) {
@@ -88,12 +92,20 @@ fun OutgoingUploadBubble(
                         Column(Modifier.weight(1f)) {
                             Text(upload.label, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
                             Spacer(Modifier.height(4.dp))
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-                                color = if (upload.failed) danger else accent,
-                                trackColor = accent.copy(alpha = .15f)
-                            )
+                            if (upload.totalBytes <= 0L && !upload.failed) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                                    color = accent,
+                                    trackColor = accent.copy(alpha = .15f)
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    progress = { progress },
+                                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
+                                    color = if (upload.failed) danger else accent,
+                                    trackColor = accent.copy(alpha = .15f)
+                                )
+                            }
                         }
                     }
                 }
@@ -117,7 +129,7 @@ fun OutgoingUploadBubble(
                         Text("Retry", color = accent, fontWeight = FontWeight.Bold, fontSize = 12.sp, modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onRetry).padding(horizontal = 6.dp, vertical = 2.dp))
                     }
                     Icon(
-                        Icons.Default.Close, "Cancel",
+                        Icons.Default.Close, "Cancel upload",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(22.dp).clip(CircleShape).clickable(onClick = onCancel).padding(3.dp)
                     )

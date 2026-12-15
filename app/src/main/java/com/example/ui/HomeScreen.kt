@@ -111,6 +111,7 @@ import com.example.data.Post
 import com.example.data.OfflineReels
 import com.example.data.ReelSeenStore
 import com.example.data.ReelLinks
+import com.example.data.ReelsConfig
 import com.example.data.embedPlaybackUrl
 import com.example.data.isEmbedReel
 import com.example.data.PostComment
@@ -3978,7 +3979,14 @@ fun ReelsFeedScreen(
     var searchAnchorId by remember { mutableStateOf<String?>(null) }
     val online = remember(posts) { OfflineReels.isOnline(context) }
     val offlineItems by OfflineReels.items.collectAsState()
-    LaunchedEffect(Unit) { OfflineReels.load(context) }
+    LaunchedEffect(Unit) { OfflineReels.load(context); ReelsConfig.start() }
+    // Auto-scroll (v6.9): when on, a finished reel advances to the next one
+    // instead of looping. Persisted per device.
+    val reelsPrefs = remember(context) {
+        context.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
+    }
+    var autoScroll by remember { mutableStateOf(reelsPrefs.getBoolean("auto_scroll", false)) }
+    val feedScope = rememberCoroutineScope()
 
     // v6.6: random order, no repeats. Seen ids live on the phone; when every
     // reel has been seen the pool reshuffles. Expired reels never show.
@@ -4065,7 +4073,7 @@ fun ReelsFeedScreen(
                 Spacer(Modifier.height(12.dp)); Text(tr("No reels yet"), color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text(
                     if (!online) "Internet নেই — offline ভিডিও download করা থাকলে এখানে চলত।"
-                    else "Create a reel, or submit a YouTube/TikTok link for approval.",
+                    else "Create a reel, or submit a YouTube/TikTok link — it publishes directly to Reels.",
                     color = Color.White.copy(.65f), textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(12.dp)); Button(onClick = onCreateReel) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text(tr("Create Reel")) }
@@ -4081,9 +4089,21 @@ fun ReelsFeedScreen(
         base + reels.indexOfFirst { it.id == anchorId }.coerceAtLeast(0)
     }
     val pager = rememberPagerState(initialPage = startPage, pageCount = { Int.MAX_VALUE })
-    LaunchedEffect(anchorId) {
-        if (anchorId != null && reels.any { it.id == anchorId }) {
-            runCatching { pager.scrollToPage(startPage) }
+    // Anchor fix (v6.9): wait until the stable order actually contains the
+    // anchor (search pick / deep link), then compute its page from the
+    // reels list at that moment. The old effect fired before the stable
+    // order updated and scrolled to a stale page. Handled once per anchor
+    // so later appends never yank the user back.
+    var handledAnchorId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(anchorId, stableReelIds) {
+        if (anchorId == null || handledAnchorId == anchorId) return@LaunchedEffect
+        if (stableReelIds.firstOrNull() == anchorId || reels.any { it.id == anchorId }) {
+            val index = reels.indexOfFirst { it.id == anchorId }
+            if (index >= 0) {
+                val base = (Int.MAX_VALUE / 2).let { it - (it % reels.size) }
+                runCatching { pager.scrollToPage(base + index) }
+                handledAnchorId = anchorId
+            }
         }
     }
     LaunchedEffect(reels, pager) {
@@ -4102,6 +4122,14 @@ fun ReelsFeedScreen(
                 post = source, owner = users.find { it.uid == source.senderId },
                 isActive = pager.currentPage == page, isNext = page == pager.currentPage + 1,
                 viewModel = viewModel, pageKey = page,
+                autoScroll = autoScroll,
+                onEnded = {
+                    if (autoScroll && pager.currentPage == page) {
+                        feedScope.launch {
+                            runCatching { pager.animateScrollToPage(page + 1) }
+                        }
+                    }
+                },
                 onProfileSelected = { user -> VideoPlayerManager.pause(); onProfileSelected(user) },
                 onNotInterested = { hiddenReelIds = hiddenReelIds + source.id },
                 onOpenOffline = { showOffline = true },
@@ -4125,6 +4153,25 @@ fun ReelsFeedScreen(
                 .border(1.dp, Color.White.copy(alpha = .18f), CircleShape),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            IconButton(
+                onClick = {
+                    autoScroll = !autoScroll
+                    reelsPrefs.edit().putBoolean("auto_scroll", autoScroll).apply()
+                    Toast.makeText(
+                        context,
+                        if (autoScroll) "Auto-scroll ON • শেষ হলে পরের ভিডিও" else "Auto-scroll OFF • একই ভিডিও loop হবে",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                modifier = Modifier.size(40.dp)
+                    .then(
+                        if (autoScroll) Modifier.background(
+                            MaterialTheme.colorScheme.primary.copy(alpha = .85f), CircleShape
+                        ) else Modifier
+                    )
+            ) {
+                Icon(Icons.Default.Repeat, "Auto-scroll • অটো পরের ভিডিও", tint = Color.White, modifier = Modifier.size(20.dp))
+            }
             IconButton(onClick = { showSearch = true }, modifier = Modifier.size(40.dp)) {
                 Icon(Icons.Default.Search, "Search reels • রিলস খুঁজুন", tint = Color.White, modifier = Modifier.size(20.dp))
             }
@@ -4161,6 +4208,13 @@ fun VerticalVideoFeedDialog(
     onDismiss: () -> Unit
 ) {
     if (videos.isEmpty()) return
+    val dialogContext = LocalContext.current
+    val autoScroll = remember(dialogContext) {
+        dialogContext.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
+            .getBoolean("auto_scroll", false)
+    }
+    val dialogScope = rememberCoroutineScope()
+    LaunchedEffect(Unit) { ReelsConfig.start() }
     val pagerState = rememberPagerState(initialPage = startIndex.coerceIn(videos.indices), pageCount = { videos.size })
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -4175,6 +4229,17 @@ fun VerticalVideoFeedDialog(
                     isActive = pagerState.currentPage == page,
                     isNext = page == pagerState.currentPage + 1,
                     viewModel = viewModel,
+                    autoScroll = autoScroll,
+                    onEnded = {
+                        // Stop at the end of this finite list (no wrap).
+                        if (autoScroll && pagerState.currentPage == page &&
+                            page < videos.lastIndex
+                        ) {
+                            dialogScope.launch {
+                                runCatching { pagerState.animateScrollToPage(page + 1) }
+                            }
+                        }
+                    },
                     onProfileSelected = onProfileSelected
                 )
             }
@@ -4204,6 +4269,8 @@ private fun ImmersiveVideoPage(
     onProfileSelected: (User) -> Unit,
     pageKey: Int = 0,
     isNext: Boolean = false,
+    autoScroll: Boolean = false,
+    onEnded: () -> Unit = {},
     onNotInterested: () -> Unit = {},
     onOpenOffline: () -> Unit = {},
     onOpenSearch: () -> Unit = {}
@@ -4225,8 +4292,45 @@ private fun ImmersiveVideoPage(
     var showOverflow by remember(post.id) { mutableStateOf(false) }
     val savedPostIds by viewModel.savedPostIds.collectAsState()
     val isSaved = post.id in savedPostIds
+    // isPaused = USER intent only (tap). Provider-reported playback lives in
+    // providerPlaying; a provider pause must never flip user intent (v6.9
+    // auto-pause fix — TikTok/YouTube pause themselves on visibility changes
+    // and the old code then treated the reel as user-paused forever).
     var isPaused by remember(post.id) { mutableStateOf(false) }
-    LaunchedEffect(isActive) { if (!isActive) isPaused = false }
+    var providerPlaying by remember(post.id) { mutableStateOf(false) }
+    var resumeNonce by remember(post.id) { mutableIntStateOf(0) }
+    var ended by remember(post.id) { mutableStateOf(false) }
+    val reelsConfig by ReelsConfig.state.collectAsState()
+    fun handlePlayingChanged(playing: Boolean) {
+        val wasPlaying = providerPlaying
+        providerPlaying = playing
+        if (playing) ended = false
+        // Unexpected pause while this page is active and the user did not
+        // pause: force-play again instead of staying stuck.
+        if (!playing && wasPlaying && isActive && !isPaused && !ended) resumeNonce++
+    }
+    fun handleEnded() {
+        ended = true
+        providerPlaying = false
+        if (isActive) onEnded()
+    }
+    LaunchedEffect(isActive) {
+        if (!isActive) { isPaused = false; ended = false }
+    }
+    // App resume: force play if active and user did not pause (native side
+    // resumes inside SharedCachedVideo's own lifecycle observer).
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val activeNow = rememberUpdatedState(isActive)
+    val userPausedNow = rememberUpdatedState(isPaused)
+    DisposableEffect(lifecycleOwner, post.id) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME &&
+                activeNow.value && !userPausedNow.value
+            ) resumeNonce++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var heartBurst by remember(post.id) { mutableStateOf(0) }
     var comment by remember(post.id) { mutableStateOf("") }
     var replyingToComment by remember(post.id) { mutableStateOf<PostComment?>(null) }
@@ -4252,7 +4356,11 @@ private fun ImmersiveVideoPage(
             post.videoUrl.isNotBlank() -> SharedCachedVideo(
                 ownerId = "reel_${post.id}_$pageKey", videoUrl = post.videoUrl,
                 thumbnailUrl = post.thumbnailUrl.ifBlank { post.imageUrl }, active = isActive,
-                playWhenReady = isActive && !isPaused, sound = soundOn, modifier = Modifier.fillMaxSize()
+                playWhenReady = isActive && !isPaused, sound = soundOn,
+                repeat = !autoScroll, blurEnabled = reelsConfig.blurEnabled,
+                onEnded = { handleEnded() },
+                onPlayingChanged = { playing -> if (isActive) handlePlayingChanged(playing) },
+                modifier = Modifier.fillMaxSize()
             )
             isEmbed && (isActive || isNext) -> ReelEmbedWebView(
                 // Active page plays with sound; the next page pre-warms muted
@@ -4266,7 +4374,13 @@ private fun ImmersiveVideoPage(
                 preload = isNext,
                 muted = embedMuted,
                 paused = isPaused,
-                onPlayingChanged = { playing -> if (isActive) isPaused = !playing },
+                blurEnabled = reelsConfig.blurEnabled,
+                aspectRatio = if (post.embedWidth > 0 && post.embedHeight > 0)
+                    post.embedWidth.toFloat() / post.embedHeight.toFloat() else 0f,
+                loop = !autoScroll,
+                resumeNonce = resumeNonce,
+                onEnded = { handleEnded() },
+                onPlayingChanged = { playing -> if (isActive) handlePlayingChanged(playing) },
                 modifier = Modifier.fillMaxSize()
             )
             else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -4288,7 +4402,12 @@ private fun ImmersiveVideoPage(
             }
         }
         Box(Modifier.fillMaxWidth().fillMaxHeight(.45f).align(Alignment.BottomCenter).background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .55f)))))
-        Box(Modifier.fillMaxSize().pointerInput(post.id) {
+        // Embed: gesture overlay covers only the left 55% so TikTok/YouTube's
+        // own right rail (like/comment/share) stays clickable (v6.9).
+        Box(
+            Modifier.align(Alignment.CenterStart).fillMaxHeight()
+                .fillMaxWidth(if (isEmbed) .55f else 1f)
+                .pointerInput(post.id) {
             detectTapGestures(
                 onTap = { isPaused = !isPaused },
                 onDoubleTap = {
@@ -4311,7 +4430,7 @@ private fun ImmersiveVideoPage(
             )
         })
         AnimatedVisibility(
-            visible = isPaused,
+            visible = isPaused && !providerPlaying,
             modifier = Modifier.align(Alignment.Center)
         ) {
             Box(
@@ -4352,7 +4471,9 @@ private fun ImmersiveVideoPage(
             }
         }
 
-        Column(
+        // Native reels keep the Convo rail; embeds use TikTok/YouTube's own
+        // UI (controls=1) so the rail would only duplicate/block it (v6.9).
+        if (!isEmbed) Column(
             Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(end = 8.dp, bottom = 64.dp)
                 .background(Color.Black.copy(alpha = .42f), RoundedCornerShape(28.dp))
@@ -4466,8 +4587,109 @@ private fun ImmersiveVideoPage(
             }
         }
 
+
+        if (isEmbed) {
+            // One small Convo menu above the caption; provider rail stays free.
+            Box(
+                Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(end = 10.dp, bottom = 118.dp)
+            ) {
+                IconButton(
+                    onClick = { showOverflow = true },
+                    modifier = Modifier.size(38.dp)
+                        .background(Color.Black.copy(alpha = .42f), CircleShape)
+                        .border(1.dp, Color.White.copy(alpha = .18f), CircleShape)
+                ) {
+                    Icon(Icons.Default.MoreVert, "More • আরো", tint = Color.White, modifier = Modifier.size(20.dp))
+                }
+                DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
+                    DropdownMenuItem(
+                        text = { Text(if (isSaved) "Saved • সেভ করা" else "Save • সেভ করুন") },
+                        leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder, null) },
+                        onClick = {
+                            showOverflow = false
+                            viewModel.toggleSavedPost(post.id)
+                            Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                    if (post.sourceUrl.isNotBlank()) {
+                        DropdownMenuItem(
+                            text = { Text("Open original • মূল ভিডিও") },
+                            leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
+                            onClick = {
+                                showOverflow = false
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl))) }
+                            }
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Copy Convo link • লিংক কপি") },
+                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
+                        onClick = {
+                            showOverflow = false
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val link = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Convo reel link", link))
+                            Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Share Convo link • শেয়ার") },
+                        leadingIcon = { Icon(Icons.Default.Share, null) },
+                        onClick = {
+                            showOverflow = false
+                            val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                            val shareText = listOf(post.title.ifBlank { post.text }, deepLink)
+                                .filter { it.isNotBlank() }.distinct().joinToString("\n")
+                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (soundOn) "Mute • শব্দ বন্ধ" else "Sound on • শব্দ চালু") },
+                        leadingIcon = { Icon(if (soundOn) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null) },
+                        onClick = { showOverflow = false; setSoundOn(!soundOn) }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Offline videos • অফলাইন ভিডিও") },
+                        leadingIcon = { Icon(Icons.Default.Download, null) },
+                        onClick = { showOverflow = false; onOpenOffline() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Search reels • রিলস খুঁজুন") },
+                        leadingIcon = { Icon(Icons.Default.Search, null) },
+                        onClick = { showOverflow = false; onOpenSearch() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Not interested") },
+                        leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
+                        onClick = { showOverflow = false; onNotInterested() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Report") },
+                        leadingIcon = { Icon(Icons.Default.Flag, null) },
+                        onClick = {
+                            showOverflow = false
+                            viewModel.submitUserReport(post.senderId, "reel_report", "Reel ${post.id}: ${post.title.take(120)}") { _, message ->
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                "TikTok/YouTube ভিডিও download হয় না — Save করে রাখুন",
+                                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        },
+                        onClick = { showOverflow = false }
+                    )
+                }
+            }
+        }
+
         Column(
-            Modifier.align(Alignment.BottomStart).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(start = 16.dp, end = 72.dp, bottom = 16.dp)
+            Modifier.align(Alignment.BottomStart).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(start = 16.dp, end = if (isEmbed) 48.dp else 72.dp, bottom = 16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(post.senderName, color = Color.White, fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.titleMedium)
@@ -4584,7 +4806,7 @@ private fun ImmersiveVideoPage(
     }
 }
 
-/** Submit a YouTube/TikTok/Vimeo/Dailymotion link to Reels for admin approval. */
+/** Submit a YouTube/TikTok/Vimeo/Dailymotion link; it publishes directly to Reels (v6.9). */
 @Composable
 private fun SubmitReelLinkDialog(viewModel: ChatViewModel, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -4597,7 +4819,7 @@ private fun SubmitReelLinkDialog(viewModel: ChatViewModel, onDismiss: () -> Unit
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "YouTube / TikTok / Vimeo / Dailymotion লিংক পাঠান। Admin approve করলে Reels-এ দেখাবে।",
+                    "YouTube / TikTok / Vimeo / Dailymotion লিংক পাঠান — সরাসরি Reels-এ publish হয়ে যাবে।",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -4631,7 +4853,7 @@ private fun SubmitReelLinkDialog(viewModel: ChatViewModel, onDismiss: () -> Unit
             ) {
                 if (sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 else Icon(Icons.Outlined.Link, null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp)); Text("Send for approval")
+                Spacer(Modifier.width(6.dp)); Text("Publish • সরাসরি publish করুন")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr("Cancel")) } }

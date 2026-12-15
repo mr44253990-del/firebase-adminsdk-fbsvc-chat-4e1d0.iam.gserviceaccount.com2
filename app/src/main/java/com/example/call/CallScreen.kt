@@ -25,6 +25,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.core.*
@@ -274,6 +277,28 @@ fun CallScreen(
     // Video calls: one tap hides/shows every control, double tap flips the camera.
     var controlsVisible by remember { mutableStateOf(true) }
     var showFilters by remember { mutableStateOf(false) }
+    // v6.9.0: controls auto-hide after 3 s in a video call. Any tap or control touch
+    // pokes the timer back to zero; hiding also closes More / Reactions / Filters.
+    // Audio and ringing screens are untouched (controls always shown there).
+    var controlsPoke by remember { mutableLongStateOf(0L) }
+    fun hideCallControls() {
+        controlsVisible = false
+        showMoreControls = false
+        showReactions = false
+        showFilters = false
+    }
+    fun pokeCallControls() {
+        controlsVisible = true
+        controlsPoke++
+    }
+    LaunchedEffect(controlsVisible, controlsPoke, effectiveVideo, accepted, showMoreControls, showReactions, showFilters) {
+        // While a panel is open the user is mid-task: the timer waits, and the next
+        // hide (tap or timeout after closing) closes every panel together.
+        if (effectiveVideo && accepted && controlsVisible && !showMoreControls && !showReactions && !showFilters) {
+            kotlinx.coroutines.delay(3_000L)
+            hideCallControls()
+        }
+    }
     // Tap the small preview to swap main/small pictures; tap again to swap back.
     var swapped by remember { mutableStateOf(false) }
     var smallDragging by remember { mutableStateOf(false) }
@@ -283,7 +308,7 @@ fun CallScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
-                controlsVisible = true
+                pokeCallControls()
                 showFilters = false
             }
         }
@@ -373,8 +398,9 @@ fun CallScreen(
                 val smallX = maxWidth - smallW - 14.dp + with(density) { selfOffset.x.toDp() }
                 val smallY = topInset + 14.dp + with(density) { selfOffset.y.toDp() }
                 var offsetAtDragStart by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
-                val mainTap: () -> Unit = { controlsVisible = !controlsVisible; if (!controlsVisible) showFilters = false }
+                val mainTap: () -> Unit = { if (controlsVisible) hideCallControls() else pokeCallControls() }
                 val mainDoubleTap: () -> Unit = {
+                    if (controlsVisible) pokeCallControls()
                     if (!CallEngine.state.value.screenSharing && !CallEngine.state.value.cameraOff) {
                         CallEngine.switchCamera()
                         view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
@@ -453,7 +479,7 @@ fun CallScreen(
                             smallDragging = false
                             selfOffset = offsetAtDragStart
                             swapped = true
-                            controlsVisible = true
+                            pokeCallControls()
                             view.performHapticFeedback(android.view.HapticFeedbackConstants.VIRTUAL_KEY)
                         }
                     ) {
@@ -473,9 +499,14 @@ fun CallScreen(
             }
             // Camera rail (flip / light / filters) acts on the local camera wherever it is:
             // it stays on the side both when the self-view is small and when it is main.
-            if (controlsVisible && !state.screenSharing && !state.cameraOff) {
+            AnimatedVisibility(
+                visible = controlsVisible && !state.screenSharing && !state.cameraOff,
+                modifier = Modifier.align(Alignment.CenterEnd),
+                enter = fadeIn(tween(220)) + slideInHorizontally(tween(280, easing = FastOutSlowInEasing)) { it },
+                exit = fadeOut(tween(160)) + slideOutHorizontally(tween(220)) { it }
+            ) {
                 Column(
-                    Modifier.align(Alignment.CenterEnd).padding(end = 12.dp),
+                    Modifier.padding(end = 12.dp).pokeControlsOnTouch { pokeCallControls() },
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
@@ -503,10 +534,17 @@ fun CallScreen(
                 .border(34.dp, Color.White, RoundedCornerShape(0.dp))
                 .border(72.dp, Brush.radialGradient(listOf(Color.Transparent, Color(0xFFFFF4E0).copy(alpha = .55f))), RoundedCornerShape(0.dp))
         )
-        if (canMinimize && (controlsVisible || !effectiveVideo)) IconButton(
-            onClick = onMinimize,
-            modifier = Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.statusBars).padding(12.dp).background(Color.Black.copy(.42f), CircleShape)
-        ) { Icon(Icons.Default.KeyboardArrowDown, "Minimize call", tint = Color.White, modifier = Modifier.size(30.dp)) }
+        AnimatedVisibility(
+            visible = canMinimize && (controlsVisible || !effectiveVideo),
+            modifier = Modifier.align(Alignment.TopStart),
+            enter = fadeIn(tween(220)) + slideInVertically(tween(280, easing = FastOutSlowInEasing)) { -it },
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(220)) { -it }
+        ) {
+            IconButton(
+                onClick = onMinimize,
+                modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(12.dp).background(Color.Black.copy(.42f), CircleShape)
+            ) { Icon(Icons.Default.KeyboardArrowDown, "Minimize call", tint = Color.White, modifier = Modifier.size(30.dp)) }
+        }
         if (!effectiveVideo) Row(
             Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars).padding(14.dp)
                 .clip(RoundedCornerShape(18.dp)).background(Color.White.copy(alpha = .07f))
@@ -519,11 +557,18 @@ fun CallScreen(
             Text("Secure Call", color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
         }
         if (accepted) CallReactionsLayer(active = state.status == "connected" || state.status == "reconnecting")
-        if (accepted && (controlsVisible || !effectiveVideo)) CallQualityPill(
-            connected = state.status == "connected",
-            accent = callPalette.accent,
-            modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 18.dp)
-        )
+        AnimatedVisibility(
+            visible = accepted && (controlsVisible || !effectiveVideo),
+            modifier = Modifier.align(Alignment.TopCenter),
+            enter = fadeIn(tween(220)) + slideInVertically(tween(280, easing = FastOutSlowInEasing)) { -it },
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(220)) { -it }
+        ) {
+            CallQualityPill(
+                connected = state.status == "connected",
+                accent = callPalette.accent,
+                modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(top = 18.dp)
+            )
+        }
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(horizontal = 16.dp, vertical = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Spacer(Modifier.weight(if (effectiveVideo && accepted) .06f else .18f))
             AnimatedVisibility(visible = !effectiveVideo || !accepted) {
@@ -576,8 +621,13 @@ fun CallScreen(
                         }
                     }
                 )
-            } else if (controlsVisible || !effectiveVideo) {
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            } else {
+              AnimatedVisibility(
+                visible = controlsVisible || !effectiveVideo,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(300, easing = FastOutSlowInEasing)) { it / 2 },
+                exit = fadeOut(tween(160)) + slideOutVertically(tween(240)) { it / 2 }
+              ) {
+                Column(Modifier.fillMaxWidth().pokeControlsOnTouch { pokeCallControls() }, horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     AnimatedVisibility(visible = showFilters && effectiveVideo && !state.screenSharing) {
                         Row(
                             Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
@@ -689,23 +739,35 @@ fun CallScreen(
                         GlassCallButton(if (showMoreControls) Icons.Default.Close else Icons.Default.GridView, "More", active = showMoreControls, accent = callPalette.accent) { showMoreControls = !showMoreControls }
                     }
                 }
+              }
             }
             Spacer(Modifier.height(18.dp))
-            if (controlsVisible || !effectiveVideo) Row(
-                Modifier.clip(CircleShape).background(Color.White.copy(alpha = .05f))
-                    .border(1.dp, callPalette.accent.copy(alpha = .35f), CircleShape).padding(horizontal = 14.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically
+            AnimatedVisibility(
+                visible = controlsVisible || !effectiveVideo,
+                enter = fadeIn(tween(220)) + slideInVertically(tween(280, easing = FastOutSlowInEasing)) { it },
+                exit = fadeOut(tween(160)) + slideOutVertically(tween(220)) { it }
             ) {
-                Icon(Icons.Default.Lock, null, tint = callPalette.accent.copy(.7f), modifier = Modifier.size(12.dp))
-                Spacer(Modifier.width(5.dp))
-                Text("Encrypted media (WebRTC DTLS-SRTP) • Cloudflare TURN", color = callPalette.accent.copy(.6f), style = MaterialTheme.typography.labelSmall)
+                Row(
+                    Modifier.clip(CircleShape).background(Color.White.copy(alpha = .05f))
+                        .border(1.dp, callPalette.accent.copy(alpha = .35f), CircleShape).padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Default.Lock, null, tint = callPalette.accent.copy(.7f), modifier = Modifier.size(12.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Encrypted media (WebRTC DTLS-SRTP) • Cloudflare TURN", color = callPalette.accent.copy(.6f), style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
         // Hang-up is never unreachable: with controls hidden (tap to hide), a small End
         // pill stays on screen. Tapping anywhere else brings the full controls back.
-        if (accepted && effectiveVideo && !controlsVisible) {
+        AnimatedVisibility(
+            visible = accepted && effectiveVideo && !controlsVisible,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = fadeIn(tween(200)) + slideInVertically(tween(260, easing = FastOutSlowInEasing)) { it },
+            exit = fadeOut(tween(120)) + slideOutVertically(tween(180)) { it }
+        ) {
             Row(
-                Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.navigationBars)
+                Modifier.windowInsetsPadding(WindowInsets.navigationBars)
                     .padding(bottom = 22.dp).clip(CircleShape)
                     .background(Color(0xFFE53935).copy(alpha = .92f))
                     .clickable { onEndCall(); onClose() }
@@ -715,6 +777,24 @@ fun CallScreen(
                 Icon(Icons.Default.CallEnd, "End call", tint = Color.White, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("End", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+/**
+ * Observes touches (Initial pass, never consumes) so any control interaction resets
+ * the auto-hide timer. Throttled so a drag does not recompose on every move event.
+ */
+internal fun Modifier.pokeControlsOnTouch(poke: () -> Unit): Modifier = this.pointerInput(Unit) {
+    var lastPokeAt = 0L
+    awaitPointerEventScope {
+        while (true) {
+            awaitPointerEvent(PointerEventPass.Initial)
+            val now = System.currentTimeMillis()
+            if (now - lastPokeAt >= 250L) {
+                lastPokeAt = now
+                poke()
             }
         }
     }

@@ -94,18 +94,18 @@ private fun copySensitive(context: Context, label: String, value: String) {
     Toast.makeText(context, "Copied — keep this secret 🤫", Toast.LENGTH_SHORT).show()
 }
 
-private fun agentCurl(plainKey: String, provider: String, expiryMonths: Int): String {
+private fun agentCurl(plainKey: String, provider: String, expiryDays: Int): String {
     val example = if (provider == "youtube")
         "https://www.youtube.com/shorts/VIDEO_ID" else "https://www.tiktok.com/@creator/video/VIDEO_ID"
     return """curl -X POST "$AGENT_WORKER/agent/reels" \
   -H "Authorization: Bearer $plainKey" \
   -H "Content-Type: application/json" \
-  -d '{"links":["$example"],"category":"funny","expiryMonths":$expiryMonths,"dripPerHour":20}'"""
+  -d '{"links":["$example"],"category":"funny","expiryDays":$expiryDays,"dripPerHour":20}'"""
 }
 
-private fun agentPrompt(plainKey: String, label: String, scopes: List<String>, expiryMonths: Int): String {
+private fun agentPrompt(plainKey: String, label: String, scopes: List<String>, expiryDays: Int): String {
     val platforms = scopes.filter { it.startsWith("reels:") }.joinToString(" + ") { it.removePrefix("reels:").replaceFirstChar { c -> c.uppercase() } }
-    val expiryText = if (expiryMonths == 0) "posts stay forever" else "each post auto-deletes after $expiryMonths month(s)"
+    val expiryText = if (expiryDays == 0) "posts stay forever (admin setting)" else "each post auto-deletes after $expiryDays day(s) (admin setting, currently $expiryDays days). No approval needed — posts publish directly; dripPerHour only controls speed"
     return """
 You are the Convo Chat content agent "$label". Your job: every day, find fresh public $platforms short videos online and post their links to my Convo Chat app Reels through my Agent API.
 
@@ -118,7 +118,7 @@ HOW TO POST (send max 20 links per request, loop if more):
 curl -X POST "$AGENT_WORKER/agent/reels" \
   -H "Authorization: Bearer $plainKey" \
   -H "Content-Type: application/json" \
-  -d '{"links":["https://www.tiktok.com/@creator/video/VIDEO_ID","https://www.youtube.com/shorts/VIDEO_ID"],"category":"funny","expiryMonths":$expiryMonths,"dripPerHour":20}'
+  -d '{"links":["https://www.tiktok.com/@creator/video/VIDEO_ID","https://www.youtube.com/shorts/VIDEO_ID"],"category":"funny","expiryDays":$expiryDays,"dripPerHour":20}'
 
 - "category" = the video type (funny, animals, football...). "dripPerHour":20 means posts publish slowly through the day. $expiryText.
 - Response tells you accepted / duplicate / rejected with reasons. Fix rejected links, do not resend duplicates.
@@ -153,14 +153,16 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
     var threadMessages by remember { mutableStateOf<List<AgentMessageInfo>>(emptyList()) }
     var replyText by remember { mutableStateOf("") }
     var label by remember { mutableStateOf("Funny Video Agent") }
-    var expiryMonths by remember { mutableIntStateOf(2) }
+    val reelsCfg by com.example.data.ReelsConfig.state.collectAsState()
+    LaunchedEffect(Unit) { com.example.data.ReelsConfig.start() }
+    val expiryDays = reelsCfg.expiryDays
     var callEnabled by remember { mutableStateOf(true) }
     var generating by remember { mutableStateOf(false) }
     // Plain key exists only in memory after generate/regenerate — never stored.
     var plainKey by remember { mutableStateOf("") }
     var plainScopes by remember { mutableStateOf<List<String>>(emptyList()) }
     var plainLabel by remember { mutableStateOf("") }
-    var plainExpiry by remember { mutableIntStateOf(2) }
+    var plainExpiry by remember { mutableIntStateOf(10) }
 
     fun refresh() {
         db.collection("agentKeys").get().addOnSuccessListener { snap ->
@@ -231,11 +233,11 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
             "label" to name, "keyHash" to sha256Hex(secret), "scopes" to scopes,
             "enabled" to true, "createdAt" to now, "updatedAt" to now,
             "lastUsedAt" to 0L, "revokedAt" to 0L, "expiresAt" to 0L, "totalPosts" to 0L,
-            "defaultExpiryMonths" to expiryMonths.toLong(), "perMinute" to 30L,
+            "defaultExpiryMonths" to 0L, "defaultExpiryDays" to expiryDays.toLong(), "perMinute" to 30L,
             "reelsPerDay" to 200L, "callsPerDay" to 20L
         )).addOnSuccessListener {
             generating = false
-            plainKey = "cck_${keyId}_$secret"; plainScopes = scopes; plainLabel = name; plainExpiry = expiryMonths
+            plainKey = "cck_${keyId}_$secret"; plainScopes = scopes; plainLabel = name; plainExpiry = expiryDays
             AdminAudit.log("agent_key_create", "$name (${scopes.joinToString(",")})")
             refresh()
         }.addOnFailureListener {
@@ -251,7 +253,7 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
             "updatedAt" to System.currentTimeMillis()
         )).addOnSuccessListener {
             plainKey = "cck_${info.id}_$secret"; plainScopes = info.scopes; plainLabel = info.label
-            plainExpiry = info.defaultExpiryMonths.toInt()
+            plainExpiry = expiryDays
             AdminAudit.log("agent_key_regenerate", info.label)
             refresh()
         }.addOnFailureListener { Toast.makeText(context, "Failed: ${it.localizedMessage}", Toast.LENGTH_LONG).show() }
@@ -283,12 +285,7 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
 
         OutlinedTextField(label, { label = it.take(80) }, Modifier.fillMaxWidth(),
             label = { Text("Agent-এর নাম (label)") }, singleLine = true, shape = RoundedCornerShape(16.dp))
-        Text("Post auto-delete সময় (expiry)", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(1 to "1 মাস", 2 to "2 মাস", 3 to "3 মাস", 0 to "কখনো নয়").forEach { (months, text) ->
-                FilterChip(selected = expiryMonths == months, onClick = { expiryMonths = months }, label = { Text(text) })
-            }
-        }
+        Text("Post auto-delete: ${if (expiryDays == 0) "কখনো নয়" else "$expiryDays দিন"} (Admin → Reels settings থেকে বদলানো যায়, default 10 দিন। Approval লাগবে না — সরাসরি publish হবে।)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Button(onClick = { generate(listOf("tiktok")) }, enabled = !generating, modifier = Modifier.fillMaxWidth().height(52.dp), shape = RoundedCornerShape(16.dp)) {
             Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("Generate TikTok video upload", fontWeight = FontWeight.Bold)
         }
@@ -349,7 +346,7 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
                             Column(Modifier.weight(1f)) {
                                 Text(info.label, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                                 Text(info.scopes.joinToString(" · "), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("Post: ${info.totalPosts} · Expiry: ${if (info.defaultExpiryMonths == 0L) "কখনো নয়" else "${info.defaultExpiryMonths} মাস"}" +
+                                Text("Post: ${info.totalPosts} · Expiry: admin setting (${if (expiryDays == 0) "কখনো নয়" else "$expiryDays দিন"})" +
                                     (if (info.lastUsedAt > 0) " · Last used ${fmt.format(Date(info.lastUsedAt))}" else " · এখনো ব্যবহার হয়নি") +
                                     (if (info.revokedAt > 0 || !info.enabled) " · REVOKED" else ""),
                                     fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)

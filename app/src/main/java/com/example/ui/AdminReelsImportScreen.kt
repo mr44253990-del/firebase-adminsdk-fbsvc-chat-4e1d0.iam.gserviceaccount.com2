@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -74,6 +76,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.data.ReelLinks
+import com.example.data.ReelsConfig
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,6 +88,7 @@ import java.util.Locale
  *
  * NOTE: no verticalScroll here; the Admin page already scrolls (nested scroll fix).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AdminReelsImportScreen(viewModel: ChatViewModel, onClose: () -> Unit = {}, embedded: Boolean = false) {
     val context = LocalContext.current
@@ -94,12 +98,15 @@ fun AdminReelsImportScreen(viewModel: ChatViewModel, onClose: () -> Unit = {}, e
     var dripPerHour by remember { mutableFloatStateOf(0f) }
     var category by remember { mutableStateOf("") }
     var showHelp by remember { mutableStateOf(false) }
-    var queueFilter by remember { mutableStateOf("pending_review") }
-    var expiryMonths by remember { mutableStateOf(0) }
+    var queueFilter by remember { mutableStateOf("queued") }
+    // Import expiry in DAYS (v6.9); null = follow the global config default.
+    var expiryDaysChoice by remember { mutableStateOf<Int?>(null) }
+    val reelsConfig by ReelsConfig.state.collectAsState()
+    val expiryDays = expiryDaysChoice ?: reelsConfig.expiryDays
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) { viewModel.loadReelQueue() }
+    LaunchedEffect(Unit) { viewModel.loadReelQueue(); ReelsConfig.start() }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -149,6 +156,42 @@ https://vm.tiktok.com/ZMabc123/
                 }
                 if (!embedded) {
                     IconButton(onClick = onClose) { Icon(Icons.Default.Close, "Close", tint = Color.White) }
+                }
+            }
+        }
+
+        // Global Reels config (v6.9): applies to সব user, live via Firestore.
+        GlassCard {
+            Text("Reels settings • সবার জন্য", fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("ঝাপসা fill (blur)", fontWeight = FontWeight.Bold)
+                    Text(
+                        if (reelsConfig.blurEnabled) "Landscape ভিডিওর পাশে ঝাপসা background"
+                        else "Off — পাশে কালো bar (black bars)",
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = reelsConfig.blurEnabled,
+                    onCheckedChange = { ReelsConfig.save(it, reelsConfig.expiryDays) }
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Text("Default expiry • নতুন import কতদিন থাকবে", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text(
+                "সময় শেষ হলে auto মুছে যাবে। 0 = কখনো নয়।",
+                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(0, 3, 7, 10, 15, 30, 60).forEach { days ->
+                    FilterChip(
+                        selected = reelsConfig.expiryDays == days,
+                        onClick = { ReelsConfig.save(reelsConfig.blurEnabled, days) },
+                        label = { Text(if (days == 0) "Never" else "$days দিন", fontSize = 11.sp) }
+                    )
                 }
             }
         }
@@ -231,25 +274,27 @@ https://vm.tiktok.com/ZMabc123/
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(10.dp))
-            Text("Expiry • কতদিন থাকবে (publish থেকে গণনা, 1 মাস = 30 দিন)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text("Expiry • এই import কতদিন থাকবে", fontWeight = FontWeight.Bold, fontSize = 13.sp)
             Text(
-                "সময় শেষ হলে server থেকে auto মুছে যাবে; app-এও expired দেখাবে না।",
+                "Default উপরের settings থেকে (${reelsConfig.expiryDays} দিন)। " +
+                    "সময় শেষ হলে server থেকে auto মুছে যাবে।" +
+                    "",
                 fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0 to "Never • কখনো নয়", 1 to "1 month", 2 to "2 months", 3 to "3 months").forEach { (months, label) ->
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(0, 3, 7, 10, 15, 30, 60).forEach { days ->
                     FilterChip(
-                        selected = expiryMonths == months,
-                        onClick = { expiryMonths = months },
-                        label = { Text(label, fontSize = 11.sp) }
+                        selected = expiryDays == days,
+                        onClick = { expiryDaysChoice = days },
+                        label = { Text(if (days == 0) "Never • কখনো নয়" else "$days দিন", fontSize = 11.sp) }
                     )
                 }
             }
         }
 
         Button(
-            onClick = { viewModel.importAdminReelsFromText(links, postEverywhere, dripPerHour.toInt(), category, expiryMonths) },
+            onClick = { viewModel.importAdminReelsFromText(links, postEverywhere, dripPerHour.toInt(), category, expiryDays = expiryDays) },
             enabled = !importState.importing && detected > 0,
             modifier = Modifier.fillMaxWidth().height(52.dp),
             shape = RoundedCornerShape(18.dp)
@@ -391,7 +436,7 @@ https://vm.tiktok.com/ZMabc123/
                     onToggleSelect = {
                         selectedIds = if (item.id in selectedIds) selectedIds - item.id else selectedIds + item.id
                     },
-                    onPublish = { viewModel.publishReelQueueItem(item, expiryMonths = expiryMonths) },
+                    onPublish = { viewModel.publishReelQueueItem(item, expiryDays = expiryDays) },
                     onReject = { viewModel.rejectReelQueueItem(item) },
                     onDelete = { viewModel.deleteReelQueueItems(listOf(item)) }
                 )
@@ -488,7 +533,7 @@ private fun ReelQueueCard(
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    if (item.expiresAfterMonths > 0) "Expiry: publish-এর ${item.expiresAfterMonths} মাস পর auto delete"
+                    if (item.expiresAfterDays > 0) "Expiry: publish-এর ${item.expiresAfterDays} দিন পর auto delete"
                     else "Expiry: never • কখনো মুছবে না",
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

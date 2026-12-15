@@ -46,7 +46,7 @@ object VideoPlayerManager {
     }
 
     @Synchronized
-    fun acquire(context: Context, ownerId: String, url: String, play: Boolean, sound: Boolean = true): ExoPlayer {
+    fun acquire(context: Context, ownerId: String, url: String, play: Boolean, sound: Boolean = true, repeat: Boolean = true): ExoPlayer {
         val exo = ensure(context)
         owner = ownerId
         if (currentUrl != url) {
@@ -58,6 +58,8 @@ object VideoPlayerManager {
             // A previous network error leaves the player idle; retry instead of staying blank.
             exo.prepare()
         }
+        // Auto-scroll (v6.9): repeat off so STATE_ENDED can advance the feed.
+        exo.repeatMode = if (repeat) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         exo.volume = if (sound) 1f else 0f
         exo.playWhenReady = play
         return exo

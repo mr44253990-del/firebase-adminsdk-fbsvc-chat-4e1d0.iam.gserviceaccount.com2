@@ -12,6 +12,11 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -32,6 +37,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.border
@@ -79,8 +87,27 @@ fun GroupCallScreen(
     var joinRequested by remember { mutableStateOf(autoStart) }
     var showDiagnostics by remember { mutableStateOf(false) }
     var showMoreControls by remember { mutableStateOf(false) }
-    BackHandler(enabled = started && state.status !in listOf("idle", "ended", "failed")) { onMinimize() }
     var showAddPeople by remember { mutableStateOf(false) }
+    // v6.9.0: video group calls auto-hide controls after 3 s (tap toggles, any control
+    // touch resets the timer, hiding closes More). A small red End pill always stays.
+    // Audio group calls keep controls on screen, as before.
+    var controlsVisible by remember { mutableStateOf(true) }
+    var controlsPoke by remember { mutableLongStateOf(0L) }
+    fun hideGroupControls() {
+        controlsVisible = false
+        showMoreControls = false
+    }
+    fun pokeGroupControls() {
+        controlsVisible = true
+        controlsPoke++
+    }
+    LaunchedEffect(controlsVisible, controlsPoke, state.video, started, showMoreControls, showAddPeople) {
+        if (state.video && started && controlsVisible && !showMoreControls && !showAddPeople) {
+            kotlinx.coroutines.delay(3_000L)
+            hideGroupControls()
+        }
+    }
+    BackHandler(enabled = started && state.status !in listOf("idle", "ended", "failed")) { onMinimize() }
     // The call is over (host ended it for everyone, we were removed, or the last person left):
     // tell the user why and close the screen instead of leaving frozen tiles behind.
     var sawLiveCall by remember { mutableStateOf(false) }
@@ -250,10 +277,16 @@ fun GroupCallScreen(
         return
     }
 
+    Box(Modifier.fillMaxSize()) {
     Scaffold(
         containerColor = Color.Transparent,
         contentColor = Color.White,
         topBar = {
+          AnimatedVisibility(
+            visible = controlsVisible || !state.video,
+            enter = fadeIn(tween(220)) + slideInVertically(tween(280)) { -it },
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(220)) { -it }
+          ) {
             TopAppBar(
                 title = {
                     var elapsed by remember { mutableLongStateOf(0L) }
@@ -333,11 +366,18 @@ fun GroupCallScreen(
                     actionIconContentColor = Color.White
                 )
             )
+          }
         },
         bottomBar = {
+          AnimatedVisibility(
+            visible = joinRequested && started && (controlsVisible || !state.video),
+            enter = fadeIn(tween(220)) + slideInVertically(tween(300)) { it / 2 },
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(240)) { it / 2 }
+          ) {
             if (joinRequested && started) {
                 Surface(
-                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp)
+                        .pokeControlsOnTouch { pokeGroupControls() },
                     shape = RoundedCornerShape(30.dp),
                     color = Color.Black.copy(alpha = .46f),
                     border = androidx.compose.foundation.BorderStroke(1.dp, Brush.horizontalGradient(listOf(callPalette.accent.copy(alpha = .7f), Color.White.copy(alpha = .12f), callPalette.accent.copy(alpha = .5f))))
@@ -438,9 +478,34 @@ fun GroupCallScreen(
                 }
                 }
             }
+          }
         }
     ) { padding ->
-        Column(Modifier.fillMaxSize().background(Brush.verticalGradient(callPalette.background)).drawBehind { drawThemeTexture(callPalette.texture, callPalette.accent, 1.2f) }.padding(padding).padding(8.dp)) {
+        Column(
+            Modifier.fillMaxSize().background(Brush.verticalGradient(callPalette.background))
+                .drawBehind { drawThemeTexture(callPalette.texture, callPalette.accent, 1.2f) }
+                .pointerInput(state.video, started) {
+                    if (!state.video || !started) return@pointerInput
+                    awaitPointerEventScope {
+                        var downAt = 0L
+                        var downPos = androidx.compose.ui.geometry.Offset.Zero
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull() ?: continue
+                            if (change.pressed && !change.previousPressed) {
+                                downAt = change.uptimeMillis; downPos = change.position
+                            } else if (!change.pressed && change.previousPressed) {
+                                val quick = change.uptimeMillis - downAt in 1..350L
+                                val still = (change.position - downPos).getDistance() < 40f
+                                if (quick && still) {
+                                    if (controlsVisible) hideGroupControls() else pokeGroupControls()
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(padding).padding(8.dp)
+        ) {
             if (!joinRequested) {
                 Card(
                     modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -673,6 +738,26 @@ fun GroupCallScreen(
                 }
             }
         }
+    }
+    // Hang-up is never unreachable while controls are hidden.
+    AnimatedVisibility(
+        visible = state.video && started && !controlsVisible,
+        modifier = Modifier.align(Alignment.BottomCenter),
+        enter = fadeIn(tween(200)) + slideInVertically(tween(260)) { it },
+        exit = fadeOut(tween(120)) + slideOutVertically(tween(180)) { it }
+    ) {
+        Row(
+            Modifier.navigationBarsPadding().padding(bottom = 22.dp).clip(CircleShape)
+                .background(Color(0xFFE53935).copy(alpha = .92f))
+                .clickable { GroupCallEngine.end(); onClose() }
+                .padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.CallEnd, "End call", tint = Color.White, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(if (isHost) "End all" else "Leave", color = Color.White, fontWeight = FontWeight.Bold)
+        }
+    }
     }
 }
 
