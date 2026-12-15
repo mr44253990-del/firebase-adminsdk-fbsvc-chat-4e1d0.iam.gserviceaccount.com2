@@ -4,6 +4,35 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AF. Version 6.5.3 — server embed page for TikTok/YouTube reels (2026-12-15)
+
+Phone retest of 6.5.2: app fine, but TikTok/YouTube embed reels STILL black.
+The local wrapper (loadDataWithBaseURL pretending to be the Worker origin)
+did not convince the providers on a real WebView — a data-loaded page has
+no real HTTP navigation/origin behind it, whatever base URL it claims.
+
+- **Worker API 59:** new public `GET /embed/reel?provider=&id=&muted=&
+  autoplay=&poster=` returns a real HTML server page framing the official
+  player (TikTok player/v1, YouTube IFrame API on youtube-nocookie, Vimeo,
+  Dailymotion), strict per-provider id validation, poster https-only +
+  escaped, per-provider CSP, cache headers, non-black loading/poster,
+  Retry/Open-original banner on error. Bridge: page reports
+  ready/playing/paused/error/muted via AndroidBridge.onReelEvent(JSON)
+  (+ console/parent postMessage); Android sends mute/unmute/play/pause via
+  convo-reel-command postMessage. 23 new worker tests (64/65 suite; the 1
+  fail is pre-existing on 6.5.2 HEAD too).
+- **App:** ReelEmbedWebView now loadUrl()s the Worker page first (real HTTP
+  page, real Referer/origin). Strategy chain: server page -> local wrapper
+  -> thumbnail card with Retry/Open original + diagnostic line
+  (e.g. `tiktok • server:timeout → local:error-153`). Success means a
+  bridge ready/playing event, not onPageFinished. Timeouts: server 12 s,
+  local 10 s, preload 20 s, 5 s grace after page finish. Sound still
+  auto-on by default, mute via bridge command (no reload), neighbour
+  pre-warm muted behind thumbnail, swipe unmutes in place.
+- 📱 Needs phone retest: TikTok + YouTube reel playing with sound, swipe
+  preload, diagnostic card on bad net. TikTok may still block some
+  regions/WebViews — then the card (not black) + diagnostic code shows.
+
 ## AE. Version 6.5.2 — embed playback fix, sound auto-on, preload (2026-12-15)
 
 Phone report (Infinix X6836): TikTok imported reel = black screen (name/

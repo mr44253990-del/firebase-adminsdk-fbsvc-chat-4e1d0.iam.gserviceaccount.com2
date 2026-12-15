@@ -12,10 +12,10 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 58;
+const WORKER_API_VERSION = 59;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
-const WORKER_RELEASE = "6.5.0";
+const WORKER_RELEASE = "6.5.3";
 
 // Optional extra data forwarded to the device (rich image notifications, group calls, …).
 const PUSH_EXTRA_KEYS = ["imageUrl", "roomId", "groupId", "groupName", "memberIds", "videoCall", "probeId", "chatId", "previewKind", "recipientUid"];
@@ -30,7 +30,7 @@ function pushExtras(payload) {
   }
   return out;
 }
-const WORKER_ROUTES = ["web-pair", "push", "sessions", "mfa", "admin", "clouddb", "ai", "ai-search", "media", "presence", "link-preview", "profile", "post", "turn", "sfu", "auto-reply", "gmail-oauth", "public-auth-config", "reels"];
+const WORKER_ROUTES = ["web-pair", "push", "sessions", "mfa", "admin", "clouddb", "ai", "ai-search", "media", "presence", "link-preview", "profile", "post", "turn", "sfu", "auto-reply", "gmail-oauth", "public-auth-config", "reels", "embed"];
 
 export default {
   async scheduled(controller, env, ctx) {
@@ -52,6 +52,14 @@ export default {
           "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Media-Tags, X-Media-Title",
         },
       });
+    }
+
+    // Public reel embed page (v6.5.3): server-rendered official-player iframe wrapper so
+    // the Android WebView loads the player from this Worker's origin (real HTTP Referer —
+    // a top-level embed URL has none and YouTube answers Error 153 / black screen).
+    // No auth, no env: provider + video id are strictly validated in reelEmbedPage().
+    if (path === "/embed/reel") {
+      return reelEmbedPage(request, url);
     }
 
     // Web companion pairing is explicit, short-lived and proxy-only: no Firebase ID/refresh
@@ -3792,6 +3800,503 @@ async function fetchWithTimeout(url, options = {}, ms = 8000) {
   const timer = setTimeout(() => controller.abort(), ms);
   try { return await fetch(url, { ...options, signal: controller.signal }); }
   finally { clearTimeout(timer); }
+}
+/* ------------------------------------------------------------------ *
+ * Public reel embed page (v6.5.3)
+ *
+ *   GET /embed/reel?provider=tiktok|youtube|vimeo|dailymotion&id=VIDEO_ID
+ *                  &muted=0|1&autoplay=0|1&loop=0|1&poster=<https-url>
+ *
+ * Defaults: muted=1 (autoplay-safe; unmute via command), autoplay=1, loop=1.
+ * An invalid poster is dropped, never reflected; invalid provider/id -> 400.
+ *
+ * Bridge out (page -> Android): every state change is sent three ways —
+ *   window.AndroidBridge.onReelEvent(JSON string),
+ *   console.log("CONVO_REEL_EVENT:" + JSON),
+ *   window.parent.postMessage(payload, "*") when iframed.
+ * Payload: {type:event, event, kind:"convo-reel-event", provider, videoId,
+ *           muted, playing, ready, ts, code?, message?}
+ * (`type` carries the event name — that is what the Android parser reads.)
+ * event: loaded | ready | playing | paused | buffering | ended | muted |
+ *        autoplay-blocked | error
+ *
+ * Commands in (Android -> page), any of:
+ *   postMessage({type:"convo-reel-command", command:"mute"|"unmute"|"play"|"pause"})
+ *   window.convoReelCommand("mute") / window.ConvoReel.mute()/.unmute()/.play()/.pause()
+ * Commands sent before the player is ready are queued and applied on ready.
+ * ------------------------------------------------------------------ */
+const REEL_EMBED_ID_PATTERNS = {
+  youtube: /^[A-Za-z0-9_-]{6,20}$/,
+  tiktok: /^\d{5,25}$/,
+  vimeo: /^\d{4,15}$/,
+  dailymotion: /^[A-Za-z0-9]{4,15}$/
+};
+function reelEmbedFlag(value, fallback) {
+  if (value === null || value === undefined || value === "") return fallback;
+  const v = String(value).trim().toLowerCase();
+  if (v === "1" || v === "true" || v === "yes") return true;
+  if (v === "0" || v === "false" || v === "no") return false;
+  return fallback;
+}
+function reelEmbedPoster(raw) {
+  const text = String(raw || "").trim();
+  if (!text || text.length > 2048) return "";
+  let u;
+  try { u = new URL(text); } catch (_) { return ""; }
+  if (u.protocol !== "https:" || u.username || u.password) return "";
+  return u.toString();
+}
+function reelEmbedOriginalUrl(provider, id) {
+  switch (provider) {
+    case "youtube": return `https://www.youtube.com/watch?v=${id}`;
+    case "tiktok": return `https://www.tiktok.com/video/${id}`;
+    case "vimeo": return `https://vimeo.com/${id}`;
+    case "dailymotion": return `https://www.dailymotion.com/video/${id}`;
+    default: return "";
+  }
+}
+function reelEmbedFrameSrc(provider, id, muted, autoplay, loop) {
+  const a = autoplay ? 1 : 0, m = muted ? 1 : 0, l = loop ? 1 : 0;
+  switch (provider) {
+    // YouTube is built by the IFrame API (host youtube-nocookie); no static src.
+    case "tiktok":
+      return `https://www.tiktok.com/player/v1/${id}?autoplay=${a}&muted=${m}&loop=${l}&controls=1&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0&native_context_menu=0`;
+    case "vimeo":
+      return `https://player.vimeo.com/video/${id}?autoplay=${a}&muted=${m}&playsinline=1&loop=${l}&controls=0&title=0&byline=0&portrait=0&dnt=1`;
+    case "dailymotion":
+      return `https://www.dailymotion.com/embed/video/${id}?autoplay=${a}&mute=${m}&playsinline=1&queue-enable=false&sharing-enable=false`;
+    default: return "";
+  }
+}
+function reelEmbedCsp(provider, poster) {
+  const frame = {
+    youtube: "https://www.youtube-nocookie.com https://www.youtube.com",
+    tiktok: "https://www.tiktok.com",
+    vimeo: "https://player.vimeo.com",
+    dailymotion: "https://www.dailymotion.com https://geo.dailymotion.com"
+  }[provider] || "'none'";
+  // iframe_api loads the widget script from s.ytimg.com; both are required.
+  const script = provider === "youtube"
+    ? "'unsafe-inline' https://www.youtube.com https://s.ytimg.com"
+    : "'unsafe-inline'";
+  const connect = provider === "youtube"
+    ? "https://www.youtube.com https://www.youtube-nocookie.com"
+    : "'none'";
+  let img = "'self' data:";
+  if (poster) { try { img += " " + new URL(poster).origin; } catch (_) {} }
+  return [
+    "default-src 'none'",
+    `script-src ${script}`,
+    "style-src 'unsafe-inline'",
+    `img-src ${img}`,
+    `frame-src ${frame}`,
+    `connect-src ${connect}`,
+    "media-src 'none'",
+    "font-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'"
+  ].join("; ");
+}
+function reelEmbedHeaders(provider, poster) {
+  return {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "public, max-age=300, stale-while-revalidate=86400, stale-if-error=86400",
+    "Content-Security-Policy": reelEmbedCsp(provider, poster),
+    "X-Content-Type-Options": "nosniff",
+    // The whole point of this page: the provider iframe must receive our origin
+    // as Referer (strict-origin sends origin only, no path/query leak).
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "autoplay=*, encrypted-media=*, fullscreen=*, picture-in-picture=*",
+    "Access-Control-Allow-Origin": "*"
+  };
+}
+function reelEmbedError(request, status, code, message) {
+  const headers = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Access-Control-Allow-Origin": "*"
+  };
+  if (status === 405) headers["Allow"] = "GET, HEAD";
+  const accept = request.headers.get("Accept") || "";
+  if (accept.includes("application/json")) {
+    return new Response(
+      request.method === "HEAD" ? "" : JSON.stringify({ error: message, code, apiVersion: WORKER_API_VERSION }),
+      { status, headers: { ...headers, "Content-Type": "application/json; charset=utf-8" } }
+    );
+  }
+  const payload = JSON.stringify({
+    type: "error", event: "error", kind: "convo-reel-event", provider: "", videoId: "",
+    muted: true, playing: false, ready: false, code, message
+  }).replace(/</g, "\\u003c");
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Video unavailable</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#f4f1ff;
+background:linear-gradient(160deg,#2a1454 0%,#12294d 55%,#3d1050 100%);
+display:grid;place-items:center;padding:24px;text-align:center}
+.card{max-width:420px;background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18);
+border-radius:20px;padding:28px 24px}
+h1{font-size:20px;margin:0 0 10px}p{margin:0 0 8px;color:#cfc8f2;font-size:14px;line-height:1.5}
+code{background:rgba(0,0,0,.35);padding:2px 7px;border-radius:6px;font-size:12px;color:#ffd9a0}
+</style></head><body>
+<main class="card"><h1>This video can't be played here</h1>
+<p>${escapeHtml(message)}</p><p><code>${escapeHtml(code)}</code></p>
+<p>Expected: /embed/reel?provider=tiktok|youtube|vimeo|dailymotion&amp;id=VIDEO_ID</p></main>
+<script>
+(function(){var text=${JSON.stringify(payload)};
+try{if(window.AndroidBridge&&typeof window.AndroidBridge.onReelEvent==="function")window.AndroidBridge.onReelEvent(text);}catch(e){}
+try{console.log("CONVO_REEL_EVENT:"+text);}catch(e){}})();
+</script>
+</body></html>`;
+  return new Response(request.method === "HEAD" ? "" : html, {
+    status,
+    headers: {
+      ...headers,
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    }
+  });
+}
+function reelEmbedPage(request, url) {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return reelEmbedError(request, 405, "METHOD_NOT_ALLOWED", "Use GET /embed/reel?provider=...&id=...");
+  }
+  const provider = String(url.searchParams.get("provider") || "").trim().toLowerCase();
+  const id = String(url.searchParams.get("id") || "").trim();
+  if (!REEL_EMBED_ID_PATTERNS[provider]) {
+    return reelEmbedError(request, 400, "INVALID_PROVIDER",
+      `Unknown provider "${provider.slice(0, 32)}". Use tiktok, youtube, vimeo or dailymotion.`);
+  }
+  if (!REEL_EMBED_ID_PATTERNS[provider].test(id)) {
+    return reelEmbedError(request, 400, "INVALID_VIDEO_ID",
+      `Invalid ${reelLabel(provider)} video id "${id.slice(0, 32)}".`);
+  }
+  const muted = reelEmbedFlag(url.searchParams.get("muted"), true);
+  const autoplay = reelEmbedFlag(url.searchParams.get("autoplay"), true);
+  const loop = reelEmbedFlag(url.searchParams.get("loop"), true);
+  const poster = reelEmbedPoster(url.searchParams.get("poster"));
+  const label = reelLabel(provider);
+  const originalUrl = reelEmbedOriginalUrl(provider, id);
+  const cfg = JSON.stringify({ provider, id, muted, autoplay, loop }).replace(/</g, "\\u003c");
+  const playerHtml = provider === "youtube"
+    ? `<div id="yt-player"></div>`
+    : `<iframe id="player-frame" src="${escapeHtml(reelEmbedFrameSrc(provider, id, muted, autoplay, loop))}" title="${escapeHtml(label)} video player" allow="autoplay; encrypted-media; picture-in-picture; fullscreen; accelerometer; gyroscope; clipboard-write; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>${escapeHtml(label)} reel</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden}
+body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#f4f1ff;
+background:linear-gradient(160deg,#2a1454 0%,#12294d 55%,#3d1050 100%)}
+#stage{position:fixed;inset:0}
+#poster{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.6;transition:opacity .45s ease}
+#art{position:absolute;inset:0;display:grid;place-items:center;font-size:96px;color:rgba(255,255,255,.16)}
+#player-slot{position:absolute;inset:0}
+#player-slot iframe,#yt-player{position:absolute;inset:0;width:100%;height:100%;border:0}
+#loading{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;gap:10px;align-items:center;
+background:rgba(16,10,38,.72);border:1px solid rgba(255,255,255,.2);border-radius:999px;padding:10px 18px;font-size:14px}
+.spinner{width:18px;height:18px;border-radius:50%;border:3px solid rgba(255,255,255,.25);border-top-color:#fff;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#big-play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:76px;height:76px;border-radius:50%;
+border:1px solid rgba(255,255,255,.35);background:rgba(16,10,38,.66);color:#fff;font-size:30px;cursor:pointer}
+#banner{position:absolute;left:12px;right:12px;bottom:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+background:rgba(16,10,38,.85);border:1px solid rgba(255,255,255,.22);border-radius:14px;padding:10px 14px;font-size:13px}
+#banner[hidden],#big-play[hidden]{display:none}
+#banner-text{flex:1;min-width:140px;color:#e6e0ff}
+#banner button,#banner a{background:#6d4bd8;color:#fff;border:0;border-radius:999px;padding:7px 14px;
+font-size:13px;text-decoration:none;cursor:pointer}
+#banner a{background:rgba(255,255,255,.14)}
+@media (prefers-reduced-motion:reduce){.spinner{animation:none}#poster{transition:none}}
+</style></head><body>
+<div id="stage">
+${poster ? `<img id="poster" src="${escapeHtml(poster)}" alt="" referrerpolicy="no-referrer">` : `<div id="art" aria-hidden="true">&#9654;</div>`}
+<div id="player-slot">${playerHtml}</div>
+<div id="loading"><span class="spinner"></span><span id="loading-text">Loading ${escapeHtml(label)}&hellip;</span></div>
+<button id="big-play" type="button" aria-label="Play video" hidden>&#9654;</button>
+<div id="banner" hidden><span id="banner-text"></span><button id="retry" type="button">Retry</button><a href="${escapeHtml(originalUrl)}" target="_blank" rel="noopener noreferrer">Open original</a></div>
+</div>
+<noscript><p style="padding:24px;text-align:center">JavaScript is needed to play this video.</p></noscript>
+<script>
+(function(){
+"use strict";
+var CFG=${cfg};
+var state={ready:false,playing:false,muted:!!CFG.muted,ended:false};
+var pending={muted:null,play:null};
+var ytPlayer=null,ytFallback=false;
+var el=function(id){return document.getElementById(id);};
+var loadingEl=el("loading"),loadingText=el("loading-text"),posterEl=el("poster"),
+    bigPlay=el("big-play"),banner=el("banner"),bannerText=el("banner-text");
+function emit(event,extra){
+  var payload={type:event,event:event,kind:"convo-reel-event",provider:CFG.provider,videoId:CFG.id,
+    muted:!!state.muted,playing:!!state.playing,ready:!!state.ready,ts:Date.now()};
+  if(extra){for(var k in extra){if(Object.prototype.hasOwnProperty.call(extra,k))payload[k]=extra[k];}}
+  var text;try{text=JSON.stringify(payload);}catch(e){return;}
+  try{if(window.AndroidBridge&&typeof window.AndroidBridge.onReelEvent==="function")window.AndroidBridge.onReelEvent(text);}catch(e){}
+  try{console.log("CONVO_REEL_EVENT:"+text);}catch(e){}
+  try{if(window.parent&&window.parent!==window)window.parent.postMessage(payload,"*");}catch(e){}
+}
+function noteMuted(m,force){
+  var changed=state.muted!==!!m;state.muted=!!m;
+  if(force||changed)emit("muted");
+}
+function showBanner(msg){bannerText.textContent=msg;banner.hidden=false;}
+function hideBanner(){banner.hidden=true;}
+function fadePoster(){if(posterEl)posterEl.style.opacity="0";}
+function onReady(extra){
+  var first=!state.ready;state.ready=true;loadingEl.style.display="none";
+  if(first)emit("ready",extra);
+  applyPending();
+}
+function onPlaying(){
+  state.playing=true;state.ended=false;loadingEl.style.display="none";
+  fadePoster();hideBanner();bigPlay.hidden=true;emit("playing");
+}
+function onPaused(showButton){
+  state.playing=false;emit("paused");
+  if(showButton!==false&&!state.ended)bigPlay.hidden=false;
+}
+function onEnded(){
+  state.playing=false;state.ended=true;emit("ended");
+  if(!CFG.loop)bigPlay.hidden=false;
+}
+function onError(code,message){
+  state.playing=false;loadingEl.style.display="none";
+  emit("error",{code:String(code||"player-error"),message:String(message||"Player error")});
+  showBanner(String(message||"This video could not be played."));
+}
+function frameEl(){return el("player-frame");}
+function postToFrame(msg,origin){
+  var f=frameEl();
+  if(f&&f.contentWindow){try{f.contentWindow.postMessage(msg,origin||"*");}catch(e){}}
+}
+function doMute(wantMute){
+  if(CFG.provider==="youtube"){
+    if(ytPlayer){try{if(wantMute)ytPlayer.mute();else ytPlayer.unMute();}catch(e){}}
+    else if(ytFallback)postToFrame(JSON.stringify({event:"command",func:wantMute?"mute":"unMute",args:[]}),"https://www.youtube-nocookie.com");
+  }else if(CFG.provider==="tiktok"){
+    postToFrame({"x-tiktok-player":true,type:wantMute?"mute":"unMute"},"https://www.tiktok.com");
+  }else if(CFG.provider==="vimeo"){
+    postToFrame(JSON.stringify({method:"setMuted",value:!!wantMute}),"https://player.vimeo.com");
+    if(!wantMute)postToFrame(JSON.stringify({method:"setVolume",value:1}),"https://player.vimeo.com");
+  }else if(CFG.provider==="dailymotion"){
+    postToFrame(JSON.stringify({command:wantMute?"mute":"unmute"}),"https://www.dailymotion.com");
+  }
+}
+function doPlay(){
+  if(CFG.provider==="youtube"){
+    if(ytPlayer){try{ytPlayer.playVideo();}catch(e){}}
+    else if(ytFallback)postToFrame(JSON.stringify({event:"command",func:"playVideo",args:[]}),"https://www.youtube-nocookie.com");
+  }else if(CFG.provider==="tiktok"){
+    postToFrame({"x-tiktok-player":true,type:"play"},"https://www.tiktok.com");
+  }else if(CFG.provider==="vimeo"){
+    postToFrame(JSON.stringify({method:"play"}),"https://player.vimeo.com");
+  }else if(CFG.provider==="dailymotion"){
+    postToFrame(JSON.stringify({command:"play"}),"https://www.dailymotion.com");
+  }
+}
+function doPause(){
+  if(CFG.provider==="youtube"){
+    if(ytPlayer){try{ytPlayer.pauseVideo();}catch(e){}}
+    else if(ytFallback)postToFrame(JSON.stringify({event:"command",func:"pauseVideo",args:[]}),"https://www.youtube-nocookie.com");
+  }else if(CFG.provider==="tiktok"){
+    postToFrame({"x-tiktok-player":true,type:"pause"},"https://www.tiktok.com");
+  }else if(CFG.provider==="vimeo"){
+    postToFrame(JSON.stringify({method:"pause"}),"https://player.vimeo.com");
+  }else if(CFG.provider==="dailymotion"){
+    postToFrame(JSON.stringify({command:"pause"}),"https://www.dailymotion.com");
+  }
+}
+function applyPending(){
+  if(pending.muted!==null){var m=pending.muted;pending.muted=null;doMute(m);noteMuted(m,false);}
+  if(pending.play!==null){var p=pending.play;pending.play=null;if(p)doPlay();else doPause();}
+}
+function applyCommand(raw){
+  var cmd=String(raw||"").trim().toLowerCase();
+  if(cmd==="mute"||cmd==="unmute"){
+    var wantMute=cmd==="mute";
+    if(!state.ready)pending.muted=wantMute;
+    doMute(wantMute);noteMuted(wantMute,true);
+  }else if(cmd==="play"){
+    if(!state.ready)pending.play=true;
+    doPlay();bigPlay.hidden=true;
+  }else if(cmd==="pause"){
+    if(!state.ready)pending.play=false;
+    doPause();
+  }
+}
+window.convoReelCommand=function(cmd){applyCommand(cmd);};
+window.ConvoReel={
+  command:function(cmd){applyCommand(cmd);},
+  mute:function(){applyCommand("mute");},
+  unmute:function(){applyCommand("unmute");},
+  play:function(){applyCommand("play");},
+  pause:function(){applyCommand("pause");},
+  getState:function(){return{provider:CFG.provider,videoId:CFG.id,ready:state.ready,playing:state.playing,muted:state.muted};}
+};
+el("retry").addEventListener("click",function(){try{window.location.reload();}catch(e){}});
+bigPlay.addEventListener("click",function(){
+  bigPlay.hidden=true;applyCommand("play");
+  if(!CFG.muted)applyCommand("unmute");
+});
+function handleTikTok(data){
+  var type=data.type,value=data.value;
+  if(type==="onPlayerReady")onReady();
+  else if(type==="onStateChange"){
+    if(value===1)onPlaying();
+    else if(value===2)onPaused(false);
+    else if(value===0)onEnded();
+    else if(value===3)emit("buffering");
+  }
+  else if(type==="onMute")noteMuted(value===true||value===1||value==="true",false);
+  else if(type==="onError")onError("tiktok-error",(value&&value.message)||value||"TikTok player error");
+}
+function handleVimeo(data){
+  var ev=data.event;
+  if(ev==="ready"){
+    ["play","pause","ended","error","volumechange"].forEach(function(name){
+      postToFrame(JSON.stringify({method:"addEventListener",value:name}),"https://player.vimeo.com");
+    });
+    postToFrame(JSON.stringify({method:"getMuted"}),"https://player.vimeo.com");
+    onReady();
+  }
+  else if(ev==="play")onPlaying();
+  else if(ev==="pause")onPaused(false);
+  else if(ev==="ended")onEnded();
+  else if(ev==="error")onError("vimeo-error",(data.data&&(data.data.message||data.data.name))||"Vimeo player error");
+  else if(ev==="volumechange"&&data.data&&typeof data.data.volume==="number")noteMuted(data.data.volume===0,false);
+  else if(data.method==="getMuted"&&typeof data.value==="boolean")noteMuted(data.value,false);
+}
+function handleDailymotion(data){
+  var ev=data.event||data.type||data.name;
+  if(ev==="apiready"||ev==="ready")onReady();
+  else if(ev==="playing"||ev==="play")onPlaying();
+  else if(ev==="pause"||ev==="paused")onPaused(false);
+  else if(ev==="ended"||ev==="end")onEnded();
+  else if(ev==="error")onError("dailymotion-error",data.message||"Dailymotion player error");
+  else if(ev==="volumechange"&&typeof data.volume==="number")noteMuted(data.volume===0,false);
+}
+function handleYouTubeFallback(data){
+  var info=data.info;
+  if(data.event==="onStateChange"||(data.event==="infoDelivery"&&info&&typeof info.playerState==="number")){
+    var s=data.event==="onStateChange"?info:info.playerState;
+    if(s===1)onPlaying();else if(s===2)onPaused(false);else if(s===0)onEnded();else if(s===3)emit("buffering");
+  }
+  if(info&&typeof info.muted==="boolean")noteMuted(info.muted,false);
+  if(data.event==="onError")onError("youtube-"+String(info),"YouTube player error "+String(info));
+}
+window.addEventListener("message",function(e){
+  var data=e.data;
+  if(typeof data==="string"){
+    try{data=JSON.parse(data);}catch(err){data={type:data};}
+  }
+  if(!data||typeof data!=="object")return;
+  if(data.type==="convo-reel-command"&&typeof data.command==="string"){applyCommand(data.command);return;}
+  if(CFG.provider==="tiktok"&&e.origin==="https://www.tiktok.com")handleTikTok(data);
+  else if(CFG.provider==="vimeo"&&e.origin==="https://player.vimeo.com")handleVimeo(data);
+  else if(CFG.provider==="dailymotion"&&(e.origin==="https://www.dailymotion.com"||e.origin==="https://geo.dailymotion.com"))handleDailymotion(data);
+  else if(CFG.provider==="youtube"&&ytFallback&&e.origin==="https://www.youtube-nocookie.com")handleYouTubeFallback(data);
+});
+var frame=frameEl();
+if(frame){
+  frame.addEventListener("load",function(){
+    emit("loaded",{code:"iframe"});
+    if(CFG.provider==="dailymotion"){onReady({code:"iframe-load"});}
+    else{
+      // TikTok/Vimeo normally post a real ready event; if it never arrives the
+      // queued commands must still land, so fall back to load-based ready.
+      window.setTimeout(function(){if(!state.ready)onReady({code:"load-fallback"});},6000);
+    }
+  });
+}
+if(CFG.provider==="youtube"){
+  window.onYouTubeIframeAPIReady=function(){
+    var vars={autoplay:CFG.autoplay?1:0,mute:CFG.muted?1:0,playsinline:1,rel:0,
+      controls:0,fs:0,modestbranding:1,iv_load_policy:3};
+    if(CFG.loop){vars.loop=1;vars.playlist=CFG.id;}
+    ytPlayer=new window.YT.Player("yt-player",{
+      host:"https://www.youtube-nocookie.com",videoId:CFG.id,playerVars:vars,
+      events:{
+        onReady:function(e){
+          onReady();
+          try{noteMuted(!!e.target.isMuted(),false);}catch(err){}
+          if(CFG.autoplay&&pending.play!==false){try{e.target.playVideo();}catch(err){}}
+        },
+        onStateChange:function(e){
+          if(e.data===1)onPlaying();
+          else if(e.data===2)onPaused(false);
+          else if(e.data===0)onEnded();
+          else if(e.data===3)emit("buffering");
+          else if(e.data===5&&!CFG.autoplay)bigPlay.hidden=false;
+        },
+        onError:function(e){
+          var msgs={"2":"Invalid YouTube video id.","5":"YouTube player error.",
+            "100":"This YouTube video was removed or is private.",
+            "101":"The owner does not allow this video to be embedded.",
+            "150":"The owner does not allow this video to be embedded."};
+          onError("youtube-"+String(e.data),msgs[String(e.data)]||("YouTube player error "+String(e.data)));
+        },
+        onAutoplayBlocked:function(){
+          emit("autoplay-blocked",{code:"autoplay-blocked",message:"Autoplay with sound was blocked; playing muted."});
+          doMute(true);noteMuted(true,true);
+          if(ytPlayer){try{ytPlayer.playVideo();}catch(err){}}
+        }
+      }
+    });
+  };
+  window.setTimeout(function(){
+    if(ytPlayer||state.ready)return;
+    // IFrame API script unreachable: plain nocookie embed + postMessage commands.
+    ytFallback=true;
+    // Not an "error" event: the fallback embed may still play, and Android
+    // treats bridge errors as strategy failure.
+    emit("loaded",{code:"api-fallback",message:"YouTube IFrame API did not load; using plain embed."});
+    var slot=el("player-slot");
+    var f=document.createElement("iframe");
+    f.id="player-frame";f.title="YouTube video player";
+    f.setAttribute("allow","autoplay; encrypted-media; picture-in-picture; fullscreen");
+    f.setAttribute("allowfullscreen","");
+    f.setAttribute("referrerpolicy","strict-origin-when-cross-origin");
+    f.src="https://www.youtube-nocookie.com/embed/"+encodeURIComponent(CFG.id)+
+      "?autoplay="+(CFG.autoplay?1:0)+"&mute="+(CFG.muted?1:0)+
+      "&playsinline=1&rel=0&controls=0&enablejsapi=1&origin="+encodeURIComponent(window.location.origin);
+    f.addEventListener("load",function(){
+      emit("loaded",{code:"iframe"});
+      postToFrame(JSON.stringify({event:"listening",id:"convo-reel",channel:"widget"}),"https://www.youtube-nocookie.com");
+      onReady({code:"iframe-load"});
+    });
+    slot.innerHTML="";slot.appendChild(f);
+  },8000);
+}
+if(!CFG.autoplay){loadingEl.style.display="none";bigPlay.hidden=false;}
+// Two-stage timeout diagnostic: warn at 12s without failing the strategy
+// (Android allows a grace period past its own 12s deadline), hard error at 25s.
+window.setTimeout(function(){
+  if(!state.ready&&!state.playing){
+    loadingText.textContent="Still loading\\u2026";
+    emit("buffering",{code:"timeout-pending",message:"Player not ready after 12 seconds."});
+    showBanner("This video is taking long to load. Check the connection, retry, or open the original.");
+  }
+},12000);
+window.setTimeout(function(){
+  if(!state.ready&&!state.playing){
+    emit("error",{code:"timeout",message:"Player did not become ready within 25 seconds."});
+  }
+},25000);
+emit("loaded",{code:"page"});
+})();
+</script>
+${provider === "youtube" ? `<script src="https://www.youtube.com/iframe_api" async></script>` : ""}
+</body></html>`;
+  return new Response(request.method === "HEAD" ? "" : html, {
+    status: 200,
+    headers: reelEmbedHeaders(provider, poster)
+  });
 }
 function reelParse(raw) {
   let u;

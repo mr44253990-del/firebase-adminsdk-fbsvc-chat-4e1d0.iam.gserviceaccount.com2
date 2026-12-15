@@ -368,6 +368,53 @@ firestore.set("admin_secrets/web_pages", {});
   check("public profile page shows counters", /class="stats"/.test(html), "");
 }
 
+/* ---- public reel embed page: no auth, no env, strict id validation ---- */
+{
+  const embed = async (path, init) => {
+    const response = await worker.fetch(new Request(`https://worker.test${path}`, init), {}, ctx);
+    return { status: response.status, headers: response.headers, body: await response.text() };
+  };
+
+  const yt = await embed("/embed/reel?provider=youtube&id=dQw4w9WgXcQ&muted=0&autoplay=1&poster=https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg");
+  check("embed youtube renders without auth/env", yt.status === 200, yt.status);
+  check("embed youtube loads IFrame API", yt.body.includes("https://www.youtube.com/iframe_api"), "");
+  check("embed youtube config carries muted=false", yt.body.includes('"muted":false'), "");
+  check("embed poster is rendered", yt.body.includes('src="https://i.ytimg.com/vi/dQw4w9WgXcQ/hq.jpg"'), "");
+  check("embed bridge present", yt.body.includes("AndroidBridge") && yt.body.includes("CONVO_REEL_EVENT:") && yt.body.includes("convo-reel-command"), "");
+  // Android's parseBridgeEvent reads `type` as the event name; keep them aligned.
+  check("embed bridge type carries event name", yt.body.includes("type:event,event:event"), "");
+  check("embed content type", (yt.headers.get("Content-Type") || "").includes("text/html; charset=utf-8"), yt.headers.get("Content-Type"));
+  check("embed cache headers", (yt.headers.get("Cache-Control") || "").includes("public, max-age=300"), yt.headers.get("Cache-Control"));
+  check("embed referrer policy sends origin to player", yt.headers.get("Referrer-Policy") === "strict-origin-when-cross-origin", yt.headers.get("Referrer-Policy"));
+  check("embed nosniff", yt.headers.get("X-Content-Type-Options") === "nosniff", "");
+  const ytCsp = yt.headers.get("Content-Security-Policy") || "";
+  check("embed youtube CSP frame/script allowlist", ytCsp.includes("frame-src https://www.youtube-nocookie.com") && ytCsp.includes("https://s.ytimg.com") && ytCsp.includes("img-src 'self' data: https://i.ytimg.com"), ytCsp);
+  check("embed page is not a black screen", yt.body.includes("linear-gradient") && yt.body.includes("Loading YouTube"), "");
+
+  const tt = await embed("/embed/reel?provider=tiktok&id=7234567890123456789&muted=1");
+  check("embed tiktok official player iframe", tt.status === 200 && tt.body.includes("https://www.tiktok.com/player/v1/7234567890123456789?autoplay=1&amp;muted=1"), tt.status);
+  check("embed tiktok CSP only tiktok frame", (tt.headers.get("Content-Security-Policy") || "").includes("frame-src https://www.tiktok.com"), tt.headers.get("Content-Security-Policy"));
+  check("embed tiktok postMessage bridge", tt.body.includes("x-tiktok-player") && tt.body.includes("onPlayerReady"), "");
+
+  const vm = await embed("/embed/reel?provider=vimeo&id=123456789");
+  check("embed vimeo player iframe", vm.status === 200 && vm.body.includes("https://player.vimeo.com/video/123456789"), vm.status);
+  const dm = await embed("/embed/reel?provider=dailymotion&id=x8abcd1");
+  check("embed dailymotion player iframe", dm.status === 200 && dm.body.includes("https://www.dailymotion.com/embed/video/x8abcd1"), dm.status);
+
+  const badProvider = await embed("/embed/reel?provider=evil&id=abc123");
+  check("embed rejects unknown provider", badProvider.status === 400 && badProvider.body.includes("INVALID_PROVIDER"), badProvider.status);
+  const badId = await embed('/embed/reel?provider=youtube&id="><script>alert(1)</script>');
+  check("embed rejects malformed id without reflecting markup", badId.status === 400 && badId.body.includes("INVALID_VIDEO_ID") && !badId.body.includes("<script>alert(1)"), badId.status);
+  const shortTikTok = await embed("/embed/reel?provider=tiktok&id=123", { headers: { Accept: "application/json" } });
+  check("embed JSON diagnostic on Accept", shortTikTok.status === 400 && JSON.parse(shortTikTok.body).code === "INVALID_VIDEO_ID", shortTikTok.body);
+  const badPoster = await embed("/embed/reel?provider=youtube&id=dQw4w9WgXcQ&poster=javascript:alert(1)");
+  check("embed drops non-https poster", badPoster.status === 200 && !badPoster.body.includes("javascript:alert"), badPoster.status);
+  const post = await embed("/embed/reel?provider=youtube&id=dQw4w9WgXcQ", { method: "POST" });
+  check("embed is GET/HEAD only", post.status === 405 && post.headers.get("Allow") === "GET, HEAD", post.status);
+  const head = await embed("/embed/reel?provider=youtube&id=dQw4w9WgXcQ", { method: "HEAD" });
+  check("embed HEAD has headers, no body", head.status === 200 && head.body === "", head.status);
+}
+
 /* ---------------------------------------------------------------- summary */
 const passed = results.filter(result => result.ok).length;
 console.log(`\n${passed}/${results.length} checks passed`);

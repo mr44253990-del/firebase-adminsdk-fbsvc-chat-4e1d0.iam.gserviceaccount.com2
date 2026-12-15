@@ -1,3 +1,4 @@
+• ঠিক হলো 6.5.3 — TikTok/YouTube reel এখন server-এর আসল embed page থেকে চলবে, তাই কালো screen-এর সমস্যা দূর হবে। Sound নিজে থেকেই on, পরের ভিডিও preload, আর fail হলে thumbnail-সহ Retry / Open original ও ছোট diagnostic code দেখাবে।
 • ঠিক হলো 6.5.2 — TikTok/YouTube থেকে আনা reel এখন সত্যিই চলবে (আগে কালো screen / "configuration error" আসত)। Sound নিজে থেকেই on থাকবে, পরের ভিডিওগুলো আগে থেকে load থাকবে যাতে দুর্বল net-এও smooth চলে, আর ভিডিও fail হলে কালো screen-এর বদলে Retry / Open original আসবে।
 • ঠিক করা হয়েছে 6.5.1 — ভিডিও কলে নিজের preview-তে tap করে বড়/ছোট বদলালে আর crash হবে না।
 • ঠিক করা হয়েছে — আপনার পোস্ট আবার পাবলিক: একটা field-name bug-এ সব নতুন পোস্ট feed থেকে লুকিয়ে যাচ্ছিল, আর "শুধু আমি" পোস্ট এখন সত্যিই private। পুরনো পোস্ট অ্যাপ খুললেই নিজে থেকে ফিরে আসবে।

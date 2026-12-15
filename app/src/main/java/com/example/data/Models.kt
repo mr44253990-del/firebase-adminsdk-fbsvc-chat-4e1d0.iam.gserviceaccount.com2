@@ -338,8 +338,14 @@ object ReelLinks {
                 Parsed("vimeo", id, "https://vimeo.com/$id")
             }
             host == "dailymotion.com" || host.endsWith(".dailymotion.com") || host == "dai.ly" -> {
-                val rawId = if (host == "dai.ly") parts.firstOrNull()
-                    else if (parts.firstOrNull() == "video") parts.getOrNull(1) else null
+                val rawId = when {
+                    host == "dai.ly" -> parts.firstOrNull()
+                    parts.firstOrNull() == "video" -> parts.getOrNull(1)
+                    // Embed URLs (…/embed/video/<id>) must parse back too: the
+                    // player derives provider+id from the embed URL it is given.
+                    parts.size >= 3 && parts[0] == "embed" && parts[1] == "video" -> parts[2]
+                    else -> null
+                }
                 val id = rawId?.substringBefore('_')?.takeIf { it.matches(Regex("[A-Za-z0-9]{4,15}")) }
                     ?: return null
                 Parsed("dailymotion", id, "https://www.dailymotion.com/video/$id")
@@ -364,8 +370,10 @@ object ReelLinks {
             "tiktok" -> "https://www.tiktok.com/player/v1/$videoId" +
                 "?embed_from=oembed&autoplay=1&muted=$mute&controls=1&progress_bar=0&play_button=0" +
                 "&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0"
-            "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1"
-            "dailymotion" -> "https://www.dailymotion.com/embed/video/$videoId?autoplay=1&mute=$mute&playsinline=1"
+            // api=1 / api=postMessage opt in to the player postMessage API so
+            // the embed page can report ready/playing/error to the app bridge.
+            "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1&api=1"
+            "dailymotion" -> "https://www.dailymotion.com/embed/video/$videoId?autoplay=1&mute=$mute&playsinline=1&api=postMessage"
             else -> ""
         }
     }
