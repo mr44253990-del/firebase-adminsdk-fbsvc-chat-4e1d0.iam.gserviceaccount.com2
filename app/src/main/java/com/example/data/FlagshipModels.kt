@@ -124,15 +124,15 @@ data class FlagshipConfig(
      * v5.3 audio library (music for posts and stories). The master switch turns every
      * catalogue on or off together; the per-catalogue switches fine-tune it.
      */
-    val audioLibraryEnabled: Boolean = false,
+    val audioLibraryEnabled: Boolean = true,
     val audioAudiusEnabled: Boolean = true,
     val audioItunesEnabled: Boolean = true,
     val audioRadioEnabled: Boolean = true,
     /** Audius asks every app to identify itself with a name (no key needed). */
     val audioAudiusAppName: String = "ConvoChat",
     val audioAudiusHost: String = "https://discoveryprovider.audius.co",
-    /** Two-letter iTunes Store country for song search (US, GB, IN, BD…). */
-    val audioItunesCountry: String = "US",
+    /** Two-letter iTunes Store country for song search (BD, IN, US, GB…). BD first: Bangla/Hindi priority. */
+    val audioItunesCountry: String = "BD",
     /** v5.4 extra free catalogues. */
     val audioDeezerEnabled: Boolean = true,
     val audioOpenverseEnabled: Boolean = true,
@@ -142,6 +142,9 @@ data class FlagshipConfig(
     /** Freesound needs a free API key from freesound.org/apiv2/apply; blank = hidden. */
     val audioFreesoundEnabled: Boolean = true,
     val audioFreesoundKey: String = "",
+    /** v7.0 keyless catalogues: Internet Archive (Creative Commons audio) + Wikimedia Commons. */
+    val audioArchiveEnabled: Boolean = true,
+    val audioWikimediaEnabled: Boolean = true,
     /** v5.4 "Convo Chat Web" promo + sponsor card. The admin decides whether it shows, where it opens and what it says. */
     /** v5.7: the web version was retired; these stay only so old configuration documents still load. */
     val webPromoEnabled: Boolean = false,

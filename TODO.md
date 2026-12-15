@@ -4,6 +4,15 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AJ. Version 7.0.0 — Audio Library (2026-12-15)
+
+- Sources: +Internet Archive (CC-licensed audio, downloads-sorted) +Wikimedia Commons (free audio) keyless; existing Audius/Openverse/Radio Browser full/open, iTunes/Deezer 30s previews, Jamendo/Freesound when admin adds keys in Admin audio panel. Library default ON, iTunes country BD with IN/US fallback (BD storefront returns no songs).
+- 🇧🇩 Trending in Bangladesh + mood chips (Romantic/Sad/Happy/Party/Lofi/Islamic/Bangla/Hindi/বাংলা/হিন্দি), BN/Hindi ranking boost in All search, mood query expansion.
+- ⭐ Starred tracks (phone-local store, cap 500), Starred tab, star on every row.
+- Post composer Add music (existing) + feed playback; Note sound (existing) + @mention suggestions/chips/highlight, note design polish, music badge.
+- Licence honesty: no copyrighted Bangla/Hindi full songs; CC/open tracks + 30s previews + radio only, per-source note in UI.
+- 📱 Phone retest: each source tab plays, star/unstar, post with music plays in feed, note sound+mention.
+
 ## AI. Version 6.9.0 — blur/black admin setting, embed rail hide, auto-scroll, no-approval, 10-day expiry, file progress, scan OCR, call auto-hide (2026-12-15)
 
 Worker API 62. Rakib phone screenshots: landscape TikTok blur fill + TikTok counts behind Convo rail + "More videos" end-screen.

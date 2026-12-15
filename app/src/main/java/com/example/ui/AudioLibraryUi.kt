@@ -44,22 +44,54 @@ import com.example.data.AudioLibraryApi
 import com.example.data.AudioStreamPlayer
 import com.example.data.AudioTrack
 import com.example.data.FlagshipConfig
+import com.example.data.StarredAudioStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private fun sourceLabel(source: String) = when (source) {
-    "all" -> "All"; "audius" -> "Audius"; "itunes" -> "iTunes"; "radio" -> "Radio"; "deezer" -> "Deezer"; "openverse" -> "Open music"; "jamendo" -> "Jamendo"; "freesound" -> "Freesound"; else -> "Audio"
+    "all" -> "All"; "starred" -> "⭐ Starred"; "audius" -> "Audius"; "itunes" -> "iTunes"; "radio" -> "Radio"; "deezer" -> "Deezer"
+    "openverse" -> "Open music"; "archive" -> "Archive"; "wikimedia" -> "Wikimedia"; "jamendo" -> "Jamendo"; "freesound" -> "Freesound"; else -> "Audio"
 }
 private fun sourceColors(source: String) = when (source) {
+    "starred" -> listOf(Color(0xFFFFB300), Color(0xFFFF6F00))
     "audius" -> listOf(Color(0xFFCC0FE0), Color(0xFF7E1BCC))
     "itunes" -> listOf(Color(0xFFFF5E62), Color(0xFFFF2D55))
     "radio" -> listOf(Color(0xFF00B4DB), Color(0xFF0083B0))
     "deezer" -> listOf(Color(0xFFA238FF), Color(0xFF6A11CB))
     "openverse" -> listOf(Color(0xFFFFB03A), Color(0xFFFF6F3C))
+    "archive" -> listOf(Color(0xFFD97706), Color(0xFF78350F))
+    "wikimedia" -> listOf(Color(0xFF006699), Color(0xFF339966))
     "jamendo" -> listOf(Color(0xFF19C37D), Color(0xFF0E8F5A))
     "freesound" -> listOf(Color(0xFF3AA0FF), Color(0xFF1463E6))
     else -> listOf(Color(0xFF8B7BFF), Color(0xFF36D8E6))
 }
+private fun sourceIcon(source: String) = when (source) {
+    "all" -> Icons.Default.AllInclusive; "starred" -> Icons.Default.Star; "radio" -> Icons.Default.Radio
+    "itunes", "deezer" -> Icons.Default.MusicNote; "openverse" -> Icons.Default.Public
+    "archive" -> Icons.Default.Archive; "wikimedia" -> Icons.Default.MenuBook; else -> Icons.Default.GraphicEq
+}
+
+/** One-line licence / preview note shown under the search box for the open tab. */
+private fun licenseNote(source: String, catalogueCount: Int) = when (source) {
+    "all" -> "Results from $catalogueCount catalogues mixed together · iTunes/Deezer are 30s previews, the rest are full/open tracks"
+    "starred" -> "⭐ Your starred tracks, saved on this device — tap Use to attach one"
+    "itunes" -> "30-second previews from the iTunes catalogue (not full songs)"
+    "deezer" -> "30-second previews from the Deezer catalogue (not full songs)"
+    "radio" -> "Live stations from Radio Browser — they keep playing until stopped"
+    "openverse" -> "Openly licensed music and sounds (CC / public domain; attribution may apply)"
+    "archive" -> "Internet Archive — public-domain & Creative Commons recordings; check each item's licence"
+    "wikimedia" -> "Wikimedia Commons — freely licensed audio (CC / public domain; attribution may apply)"
+    "jamendo" -> "Full tracks from independent artists on Jamendo (Creative Commons)"
+    "freesound" -> "Sounds and clips from Freesound (Creative Commons; attribution may apply)"
+    else -> "Full tracks from independent artists on Audius"
+}
+
+/** Mood / genre shortcuts shown over the trending list; tapping one searches it. */
+private val moodChips = listOf(
+    "❤️ Romantic" to "romantic song", "😢 Sad" to "sad song", "😊 Happy" to "happy song", "🎉 Party" to "party song",
+    "🎧 Lofi" to "lofi", "🕌 Islamic" to "islamic nasheed", "🇧🇩 Bangla" to "bangla song", "🇮🇳 Hindi" to "hindi song",
+    "বাংলা" to "বাংলা গান", "হিন্দি" to "हिन्दी गाना"
+)
 
 /** Catalogues the admin has switched on (empty when the audio library is off). */
 fun enabledAudioSources(config: FlagshipConfig): List<String> = if (!config.audioLibraryEnabled) emptyList() else buildList {
@@ -68,6 +100,8 @@ fun enabledAudioSources(config: FlagshipConfig): List<String> = if (!config.audi
     if (config.audioDeezerEnabled) add("deezer")
     if (config.audioRadioEnabled) add("radio")
     if (config.audioOpenverseEnabled) add("openverse")
+    if (config.audioArchiveEnabled) add("archive")
+    if (config.audioWikimediaEnabled) add("wikimedia")
     if (config.audioJamendoEnabled && config.audioJamendoClientId.isNotBlank()) add("jamendo")
     if (config.audioFreesoundEnabled && config.audioFreesoundKey.isNotBlank()) add("freesound")
 }
@@ -92,8 +126,10 @@ fun EqualizerBars(color: Color, playing: Boolean, modifier: Modifier = Modifier)
 fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val realSources = remember(config) { enabledAudioSources(config) }
-    // "All" searches every enabled catalogue together and mixes the results.
-    val sources = remember(realSources) { if (realSources.size > 1) listOf("all") + realSources else realSources }
+    // "All" searches every enabled catalogue together; "⭐ Starred" (saved on device) sits right after it.
+    val sources = remember(realSources) { if (realSources.isEmpty()) emptyList() else listOf("all", "starred") + realSources }
+    val starred by StarredAudioStore.tracks.collectAsState()
+    LaunchedEffect(Unit) { StarredAudioStore.load(context) }
     var source by remember(sources) { mutableStateOf(sources.firstOrNull().orEmpty()) }
     var query by remember { mutableStateOf("") }
     var submitted by remember { mutableStateOf("") }
@@ -102,8 +138,17 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
     var failed by remember { mutableStateOf(false) }
     val playing by AudioStreamPlayer.playingUrl.collectAsState()
     val loading by AudioStreamPlayer.loading.collectAsState()
-    LaunchedEffect(source, submitted) {
+    LaunchedEffect(source, submitted, starred) {
         if (source.isBlank()) return@LaunchedEffect
+        if (source == "starred") {
+            // Local list, no network: filter by the search box and stay live as stars change.
+            busy = false
+            results = starred.filter {
+                submitted.isBlank() || it.title.contains(submitted, ignoreCase = true) || it.artist.contains(submitted, ignoreCase = true)
+            }
+            failed = results.isEmpty()
+            return@LaunchedEffect
+        }
         busy = true; failed = false
         val found = runCatching {
             if (source == "all") AudioLibraryApi.searchAll(realSources, submitted, config) else AudioLibraryApi.search(source, submitted, config)
@@ -118,15 +163,22 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth(.95f).fillMaxHeight(.88f), shape = RoundedCornerShape(30.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 8.dp) {
             Column(Modifier.fillMaxSize()) {
-                Box(Modifier.fillMaxWidth().background(Brush.linearGradient(sourceColors(source) + Color(0xFF1B1548))).padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.fillMaxWidth().background(Brush.linearGradient(sourceColors(source) + Color(0xFF1B1548)))) {
+                    // Soft decorative discs behind the gradient header.
+                    Box(Modifier.align(Alignment.CenterEnd).offset(x = 30.dp, y = (-26).dp).size(110.dp).clip(CircleShape).background(Color.White.copy(alpha = .12f)))
+                    Box(Modifier.align(Alignment.CenterEnd).offset(x = (-70).dp, y = 34.dp).size(64.dp).clip(CircleShape).background(Color.White.copy(alpha = .08f)))
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(46.dp).graphicsLayer { rotationZ = if (playing.isNotBlank()) spin else 0f }.clip(CircleShape).background(Color.Black.copy(alpha = .35f)).border(2.dp, Color.White.copy(alpha = .6f), CircleShape), contentAlignment = Alignment.Center) {
                             Icon(Icons.Default.Album, null, tint = Color.White)
                         }
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text("Audio library", color = Color.White, fontWeight = FontWeight.Black, fontSize = 19.sp)
-                            Text("Songs, independent artists and live radio", color = Color.White.copy(alpha = .85f), fontSize = 12.sp)
+                            Text(
+                                if (source == "starred") "${starred.size} starred track${if (starred.size == 1) "" else "s"} on this device"
+                                else "Songs, open music, archive recordings and live radio",
+                                color = Color.White.copy(alpha = .85f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
                         }
                         IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Close", tint = Color.White) }
                     }
@@ -144,51 +196,72 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                                 .clickable { if (!on) { AudioStreamPlayer.stop(); results = emptyList(); source = s } }.padding(horizontal = 14.dp, vertical = 9.dp),
                             horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(when (s) { "all" -> Icons.Default.AllInclusive; "radio" -> Icons.Default.Radio; "itunes", "deezer" -> Icons.Default.MusicNote; "openverse" -> Icons.Default.Public; else -> Icons.Default.GraphicEq }, null, tint = if (on) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                            Icon(sourceIcon(s), null, tint = if (on) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(sourceLabel(s), color = if (on) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            Text(sourceLabel(s) + if (s == "starred" && starred.isNotEmpty()) " (${starred.size})" else "", color = if (on) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                         }
                     }
                 }
                 OutlinedTextField(
                     value = query, onValueChange = { query = it.take(60) }, singleLine = true,
-                    placeholder = { Text(when (source) { "all" -> "Search every catalogue at once"; "radio" -> "Search stations (empty = popular in Bangladesh)"; "itunes", "deezer" -> "Search songs or artists"; "openverse" -> "Search free music and sounds"; else -> "Search (empty = trending)" }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    placeholder = { Text(when (source) { "all" -> "Search every catalogue at once"; "starred" -> "Search your starred tracks"; "radio" -> "Search stations (empty = popular in Bangladesh)"; "itunes", "deezer" -> "Search songs or artists"; "openverse", "wikimedia" -> "Search free music and sounds"; "archive" -> "Search archive recordings"; else -> "Search (empty = trending)" }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     leadingIcon = { Icon(Icons.Default.Search, null) },
                     trailingIcon = { if (query.isNotBlank()) IconButton(onClick = { query = ""; submitted = "" }) { Icon(Icons.Default.Close, "Clear") } },
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { submitted = query.trim() }),
                     shape = CircleShape, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
                 )
-                Text(
-                    when (source) {
-                        "all" -> "Results from ${realSources.size} catalogues mixed together"
-                        "itunes" -> "30-second previews from the iTunes catalogue"; "deezer" -> "30-second previews from the Deezer catalogue"
-                        "radio" -> "Live stations from Radio Browser — they keep playing until stopped"
-                        "openverse" -> "Openly licensed music and sounds (Freesound, Jamendo, Wikimedia…)"
-                        "jamendo" -> "Full tracks from independent artists on Jamendo"
-                        else -> "Full tracks from independent artists on Audius"
-                    },
-                    fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                )
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(licenseNote(source, realSources.size), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                // Empty search = discovery: Bangladesh trending header + mood/genre shortcuts.
+                if (query.isBlank() && source != "starred") {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.TrendingUp, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("🇧🇩 Trending in Bangladesh", fontWeight = FontWeight.Black, fontSize = 14.5.sp)
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        moodChips.forEach { (label, search) ->
+                            Row(
+                                Modifier.clip(CircleShape).background(Brush.horizontalGradient(sourceColors(source).map { it.copy(alpha = .16f) }))
+                                    .border(1.dp, sourceColors(source).first().copy(alpha = .45f), CircleShape)
+                                    .clickable { query = search; submitted = search }.padding(horizontal = 13.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) { Text(label, fontWeight = FontWeight.Bold, fontSize = 12.5.sp) }
+                        }
+                    }
+                }
                 when {
                     busy -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                     failed -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(Icons.Default.SearchOff, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(48.dp))
+                            Icon(if (source == "starred") Icons.Default.StarBorder else Icons.Default.SearchOff, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(48.dp))
                             Spacer(Modifier.height(8.dp))
-                            Text("Nothing found. Try other words, or check the connection.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                if (source == "starred") "No starred tracks yet. Tap the ☆ on any track to save it here."
+                                else "Nothing found. Try other words, or check the connection.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                     else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         items(results, key = { it.id }) { track ->
                             val isPlaying = playing == track.url
+                            val isStarred = StarredAudioStore.isStarred(track)
                             Row(
-                                Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
                                     .background(if (isPlaying) Brush.horizontalGradient(sourceColors(track.source).map { it.copy(alpha = .22f) }) else Brush.horizontalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f), MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f))))
+                                    .border(1.dp, if (isPlaying) sourceColors(track.source).first().copy(alpha = .55f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f), RoundedCornerShape(20.dp))
                                     .clickable { AudioStreamPlayer.toggle(track.url) }.padding(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Box(Modifier.size(50.dp).clip(RoundedCornerShape(14.dp)).background(Brush.linearGradient(sourceColors(track.source))), contentAlignment = Alignment.Center) {
-                                    Icon(if (track.source == "radio") Icons.Default.Radio else Icons.Default.MusicNote, null, tint = Color.White)
+                                    Icon(sourceIcon(track.source), null, tint = Color.White)
                                     if (track.artwork.startsWith("http")) AsyncImage(track.artwork, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize())
                                     if (isPlaying) Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .45f)), contentAlignment = Alignment.Center) {
                                         if (loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White) else EqualizerBars(Color.White, true)
@@ -198,8 +271,19 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                                 Column(Modifier.weight(1f)) {
                                     Text(track.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text(
-                                        (if (source == "all") sourceLabel(track.source) + " · " else "") + track.artist.ifBlank { sourceLabel(track.source) } + if (track.durationSec > 0 && track.source in setOf("audius", "jamendo", "openverse")) "  ·  %d:%02d".format(track.durationSec / 60, track.durationSec % 60) else "",
+                                        (if (source == "all" || source == "starred") sourceLabel(track.source) + " · " else "") + track.artist.ifBlank { sourceLabel(track.source) } + if (track.durationSec > 0 && track.source != "radio") "  ·  %d:%02d".format(track.durationSec / 60, track.durationSec % 60) else "",
                                         fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    val nowStarred = StarredAudioStore.toggle(context, track)
+                                    Toast.makeText(context, if (nowStarred) "⭐ Starred: ${track.title}" else "Removed from starred", Toast.LENGTH_SHORT).show()
+                                }, modifier = Modifier.size(36.dp)) {
+                                    Icon(
+                                        if (isStarred) Icons.Default.Star else Icons.Default.StarBorder,
+                                        if (isStarred) "Unstar" else "Star this track",
+                                        tint = if (isStarred) Color(0xFFFFB300) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 }
                                 IconButton(onClick = { AudioStreamPlayer.toggle(track.url) }) { Icon(if (isPlaying) Icons.Default.PauseCircle else Icons.Default.PlayCircle, if (isPlaying) "Stop" else "Preview", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp)) }
@@ -232,7 +316,7 @@ fun AudioTrackChip(title: String, artist: String, artwork: String, url: String, 
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(Modifier.size(46.dp).graphicsLayer { rotationZ = if (isPlaying && !loading) spin else 0f }.clip(CircleShape).background(Brush.linearGradient(sourceColors(source))), contentAlignment = Alignment.Center) {
-            Icon(if (source == "radio") Icons.Default.Radio else Icons.Default.MusicNote, null, tint = Color.White)
+            Icon(sourceIcon(source), null, tint = Color.White)
             if (artwork.startsWith("http")) AsyncImage(artwork, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize().clip(CircleShape))
             Box(Modifier.size(10.dp).clip(CircleShape).background(Color.Black.copy(alpha = .6f)))
         }
@@ -266,6 +350,8 @@ fun AdminAudioLibraryPanel(viewModel: ChatViewModel) {
     var jamendoId by remember(config.updatedAt) { mutableStateOf(config.audioJamendoClientId) }
     var freesound by remember(config.updatedAt) { mutableStateOf(config.audioFreesoundEnabled) }
     var freesoundKey by remember(config.updatedAt) { mutableStateOf(config.audioFreesoundKey) }
+    var archive by remember(config.updatedAt) { mutableStateOf(config.audioArchiveEnabled) }
+    var wikimedia by remember(config.updatedAt) { mutableStateOf(config.audioWikimediaEnabled) }
     var testing by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf("") }
     var showPreview by remember { mutableStateOf(false) }
@@ -274,7 +360,8 @@ fun AdminAudioLibraryPanel(viewModel: ChatViewModel) {
         audioAudiusAppName = appName.trim().ifBlank { "ConvoChat" }, audioAudiusHost = host.trim().ifBlank { "https://discoveryprovider.audius.co" },
         audioItunesCountry = country.trim().uppercase().take(2).ifBlank { "US" },
         audioDeezerEnabled = deezer, audioOpenverseEnabled = openverse, audioJamendoEnabled = jamendo, audioJamendoClientId = jamendoId.trim(),
-        audioFreesoundEnabled = freesound, audioFreesoundKey = freesoundKey.trim()
+        audioFreesoundEnabled = freesound, audioFreesoundKey = freesoundKey.trim(),
+        audioArchiveEnabled = archive, audioWikimediaEnabled = wikimedia
     )
     if (showPreview) AudioLibrarySheet(draft().copy(audioLibraryEnabled = true), onPick = {}, onDismiss = { showPreview = false })
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -291,7 +378,7 @@ fun AdminAudioLibraryPanel(viewModel: ChatViewModel) {
                 Text(if (enabled) "ON — music is available in posts and stories for everyone" else "OFF — hidden from every user", color = Color.White.copy(alpha = .88f), fontSize = 12.sp)
             }
             // Master switch: ON turns every catalogue on, OFF turns every catalogue off.
-            Switch(checked = enabled, onCheckedChange = { on -> enabled = on; audius = on; itunes = on; radio = on; deezer = on; openverse = on; jamendo = on; freesound = on })
+            Switch(checked = enabled, onCheckedChange = { on -> enabled = on; audius = on; itunes = on; radio = on; deezer = on; openverse = on; archive = on; wikimedia = on; jamendo = on; freesound = on })
         }
         Text("Catalogues (all follow the master switch)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
         listOf(
@@ -300,15 +387,17 @@ fun AdminAudioLibraryPanel(viewModel: ChatViewModel) {
             Triple("Radio Browser", "Live radio stations worldwide · no key", "radio"),
             Triple("Deezer", "30-second previews, very large catalogue · no key", "deezer"),
             Triple("Openverse", "Free, openly licensed music and sounds · no key", "openverse"),
+            Triple("Internet Archive", "Public-domain & CC recordings · no key", "archive"),
+            Triple("Wikimedia Commons", "Freely licensed audio (CC / public domain) · no key", "wikimedia"),
             Triple("Jamendo", "Full indie tracks · needs the free client id below", "jamendo"),
             Triple("Freesound", "Sound effects, loops and clips · needs the free API key below", "freesound")
         ).forEach { (title, sub, key) ->
-            val value = when (key) { "audius" -> audius; "itunes" -> itunes; "deezer" -> deezer; "openverse" -> openverse; "jamendo" -> jamendo; "freesound" -> freesound; else -> radio }
+            val value = when (key) { "audius" -> audius; "itunes" -> itunes; "deezer" -> deezer; "openverse" -> openverse; "archive" -> archive; "wikimedia" -> wikimedia; "jamendo" -> jamendo; "freesound" -> freesound; else -> radio }
             Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f)).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(34.dp).clip(RoundedCornerShape(11.dp)).background(Brush.linearGradient(sourceColors(key))), contentAlignment = Alignment.Center) { Icon(when (key) { "radio" -> Icons.Default.Radio; "itunes", "deezer" -> Icons.Default.MusicNote; "openverse" -> Icons.Default.Public; else -> Icons.Default.GraphicEq }, null, tint = Color.White, modifier = Modifier.size(18.dp)) }
+                Box(Modifier.size(34.dp).clip(RoundedCornerShape(11.dp)).background(Brush.linearGradient(sourceColors(key))), contentAlignment = Alignment.Center) { Icon(sourceIcon(key), null, tint = Color.White, modifier = Modifier.size(18.dp)) }
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) { Text(title, fontWeight = FontWeight.Bold, fontSize = 13.5.sp); Text(sub, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                Switch(checked = value && enabled, enabled = enabled, onCheckedChange = { when (key) { "audius" -> audius = it; "itunes" -> itunes = it; "deezer" -> deezer = it; "openverse" -> openverse = it; "jamendo" -> jamendo = it; "freesound" -> freesound = it; else -> radio = it } })
+                Switch(checked = value && enabled, enabled = enabled, onCheckedChange = { when (key) { "audius" -> audius = it; "itunes" -> itunes = it; "deezer" -> deezer = it; "openverse" -> openverse = it; "archive" -> archive = it; "wikimedia" -> wikimedia = it; "jamendo" -> jamendo = it; "freesound" -> freesound = it; else -> radio = it } })
             }
         }
         Text("API configuration", fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -324,7 +413,8 @@ fun AdminAudioLibraryPanel(viewModel: ChatViewModel) {
                     "audioLibraryEnabled" to d.audioLibraryEnabled, "audioAudiusEnabled" to d.audioAudiusEnabled, "audioItunesEnabled" to d.audioItunesEnabled,
                     "audioRadioEnabled" to d.audioRadioEnabled, "audioAudiusAppName" to d.audioAudiusAppName, "audioAudiusHost" to d.audioAudiusHost, "audioItunesCountry" to d.audioItunesCountry,
                     "audioDeezerEnabled" to d.audioDeezerEnabled, "audioOpenverseEnabled" to d.audioOpenverseEnabled, "audioJamendoEnabled" to d.audioJamendoEnabled, "audioJamendoClientId" to d.audioJamendoClientId,
-                    "audioFreesoundEnabled" to d.audioFreesoundEnabled, "audioFreesoundKey" to d.audioFreesoundKey
+                    "audioFreesoundEnabled" to d.audioFreesoundEnabled, "audioFreesoundKey" to d.audioFreesoundKey,
+                    "audioArchiveEnabled" to d.audioArchiveEnabled, "audioWikimediaEnabled" to d.audioWikimediaEnabled
                 )) { ok -> Toast.makeText(context, if (ok) (if (d.audioLibraryEnabled) "Saved — audio library is ON for everyone" else "Saved — audio library is OFF for everyone") else "Could not save", Toast.LENGTH_LONG).show() }
             }, modifier = Modifier.weight(1f), shape = CircleShape) { Icon(Icons.Default.Save, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Save") }
             OutlinedButton(enabled = !testing, onClick = {

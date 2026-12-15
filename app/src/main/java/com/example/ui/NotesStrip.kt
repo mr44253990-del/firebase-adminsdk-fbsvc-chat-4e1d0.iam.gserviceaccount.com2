@@ -19,6 +19,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AlternateEmail
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -31,7 +33,10 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,6 +63,25 @@ private fun noteColors(seed: String): List<Color> {
     return palettes[(seed.hashCode() and 0x7fffffff) % palettes.size]
 }
 
+/** Handle written into the note for a mention: "@username " (falls back to the name, spaceless). */
+private fun mentionHandle(user: User): String =
+    "@" + user.username.trim().removePrefix("@").ifBlank { user.name.replace(" ", "") }.ifBlank { "friend" } + " "
+
+/** The unfinished "@word" at the very end of the draft, or null when not mentioning. */
+private fun trailingMention(draft: String): MatchResult? =
+    Regex("""(?:^|\s)(@[\p{L}\p{N}_.-]*)$""").find(draft)
+
+/** Note text with every @mention picked out in a soft white pill. */
+private fun highlightedNote(text: String) = buildAnnotatedString {
+    var last = 0
+    Regex("""@[\p{L}\p{N}_.-]+""").findAll(text).forEach { match ->
+        append(text.substring(last, match.range.first))
+        withStyle(SpanStyle(fontWeight = FontWeight.Black, background = Color.White.copy(alpha = .28f))) { append(match.value) }
+        last = match.range.last + 1
+    }
+    append(text.substring(last))
+}
+
 /**
  * Friends-only, expiring notes (v5.2 redesign): each note floats as a thought bubble above the
  * person's picture inside a glowing mood ring, with the time left. Note text is never copied
@@ -68,6 +92,8 @@ fun NotesStrip(
     me: User?, myNote: UserNote?, friends: List<Pair<User, UserNote>>,
     online: List<User> = emptyList(),
     audioConfig: com.example.data.FlagshipConfig? = null,
+    /** Extra people the @mention picker may offer; friends + online are always included. */
+    mentionUsers: List<User> = emptyList(),
     onOpenChat: (User) -> Unit = {},
     onReply: (User, String) -> Unit = { _, _ -> },
     onPublishWithSound: ((String, com.example.data.AudioTrack?) -> Unit)? = null,
@@ -83,6 +109,14 @@ fun NotesStrip(
     var sound by remember(myNote?.audioUrl) { mutableStateOf(myNote?.takeIf { it.audioUrl.isNotBlank() }?.let { com.example.data.AudioTrack(id = it.audioUrl, title = it.audioTitle, artist = it.audioArtist, url = it.audioUrl) }) }
     var pickSound by remember { mutableStateOf(false) }
     if (pickSound && audioConfig != null) AudioLibrarySheet(audioConfig, onPick = { sound = it; pickSound = false }, onDismiss = { pickSound = false })
+    // @mention candidates: anyone the caller passed, plus friends and who is online (never me).
+    val mentionCandidates = remember(mentionUsers, friends, online, me?.uid) {
+        (mentionUsers + friends.map { it.first } + online)
+            .filter { it.uid.isNotBlank() && it.uid != me?.uid && it.name.isNotBlank() }
+            .distinctBy { it.uid }
+    }
+    val playingUrl by AudioStreamPlayer.playingUrl.collectAsState()
+    val audioReady = audioConfig != null && onPublishWithSound != null && enabledAudioSources(audioConfig).isNotEmpty()
     val myNoteLive = myNote?.takeIf { it.text.isNotBlank() && it.updatedAt >= now - NOTE_LIFE_MS }
     val motion = rememberInfiniteTransition(label = "notes")
     val spin by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(7000, easing = LinearEasing)), label = "ring")
@@ -93,13 +127,15 @@ fun NotesStrip(
             NoteBubbleItem(
                 name = if (myNoteLive != null) "Your note" else "Add note", image = me?.profileImageUrl.orEmpty(), initial = me?.name?.take(1)?.uppercase().orEmpty().ifBlank { "+" },
                 note = myNoteLive?.text ?: "Share a thought…", colors = if (myNoteLive != null) noteColors(myNoteLive.text) else listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.tertiary),
-                live = myNoteLive != null, spin = spin, bob = bob, showAdd = myNoteLive == null
+                live = myNoteLive != null, spin = spin, bob = bob, showAdd = myNoteLive == null,
+                hasMusic = !myNoteLive?.audioUrl.isNullOrBlank()
             ) { draft = myNote?.text.orEmpty(); editor = true }
         }
         items(active, key = { it.first.uid }) { (user, note) ->
             NoteBubbleItem(
                 name = user.name.substringBefore(' ').ifBlank { "Friend" }, image = user.profileImageUrl, initial = user.name.take(1).uppercase(),
-                note = (if (note.audioUrl.isNotBlank()) "🎵 " else "") + note.text, colors = noteColors(note.text), live = true, spin = spin, bob = bob, showAdd = false, online = user.isOnline
+                note = note.text, colors = noteColors(note.text), live = true, spin = spin, bob = bob, showAdd = false, online = user.isOnline,
+                hasMusic = note.audioUrl.isNotBlank()
             ) { viewed = user to note }
         }
         items(onlineOnly, key = { "on_" + it.uid }) { user ->
@@ -113,22 +149,104 @@ fun NotesStrip(
     if (editor) Dialog(onDismissRequest = { editor = false }) {
         Surface(shape = RoundedCornerShape(30.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 8.dp) {
             Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Your 24-hour note", fontWeight = FontWeight.Black, fontSize = 18.sp)
-                Box(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Brush.linearGradient(noteColors(draft.ifBlank { "note" }))).padding(18.dp),
-                    contentAlignment = Alignment.Center
-                ) { Text(draft.ifBlank { "Your note preview" }, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp, textAlign = TextAlign.Center) }
-                OutlinedTextField(draft, { draft = it.take(80) }, label = { Text("Visible only to your friends") }, supportingText = { Text("${draft.length}/80") }, minLines = 2, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(38.dp).clip(CircleShape).background(Brush.linearGradient(noteColors(draft.ifBlank { "note" }))), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.AlternateEmail, null, tint = Color.White, modifier = Modifier.size(19.dp))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column {
+                        Text("Your 24-hour note", fontWeight = FontWeight.Black, fontSize = 18.sp)
+                        Text("Mention a friend with @ · add a sound 🎵", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                // Gradient thought-bubble preview; mentions and the picked sound show live.
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(Brush.linearGradient(noteColors(draft.ifBlank { "note" })))
+                        .border(1.dp, Color.White.copy(alpha = .35f), RoundedCornerShape(24.dp)).padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (draft.isBlank()) Text("Your note preview", color = Color.White.copy(alpha = .85f), fontWeight = FontWeight.Bold, fontSize = 17.sp, textAlign = TextAlign.Center)
+                    else Text(highlightedNote(draft), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp, textAlign = TextAlign.Center)
+                    sound?.let { picked ->
+                        Row(
+                            Modifier.clip(CircleShape).background(Color.Black.copy(alpha = .25f)).border(1.dp, Color.White.copy(alpha = .4f), CircleShape)
+                                .clickable { AudioStreamPlayer.toggle(picked.url) }.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Icon(Icons.Default.MusicNote, null, tint = Color.White, modifier = Modifier.size(15.dp))
+                            Text(picked.title.ifBlank { "Sound" }, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 150.dp))
+                            EqualizerBars(Color.White, playing = playingUrl == picked.url)
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    draft, { draft = it.take(80) }, label = { Text("Visible only to your friends") },
+                    supportingText = { Text("${draft.length}/80") }, minLines = 2, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+                    trailingIcon = {
+                        IconButton(onClick = {
+                            // Drop an "@" at the end; the friend picker below takes it from there.
+                            if (trailingMention(draft) == null && draft.length < 80) draft = (draft + if (draft.isEmpty() || draft.endsWith(" ")) "@" else " @").take(80)
+                        }) { Icon(Icons.Default.AlternateEmail, "Mention a friend", tint = MaterialTheme.colorScheme.primary) }
+                    }
+                )
+                // @mention picker: appears while typing "@…" (or after tapping the @ button).
+                trailingMention(draft)?.let { token ->
+                    val typed = token.groupValues[1].removePrefix("@")
+                    val matches = mentionCandidates.filter {
+                        typed.isBlank() || it.name.contains(typed, ignoreCase = true) || it.username.contains(typed, ignoreCase = true)
+                    }.take(12)
+                    if (matches.isEmpty()) Text(
+                        if (mentionCandidates.isEmpty()) "No friends to mention yet — add friends first." else "No friend matches “@$typed”.",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    ) else Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        matches.forEach { friend ->
+                            AssistChip(
+                                onClick = {
+                                    val start = token.range.first + if (draft.getOrNull(token.range.first) == '@') 0 else 1
+                                    draft = (draft.substring(0, start) + mentionHandle(friend)).take(80)
+                                },
+                                leadingIcon = {
+                                    Box(Modifier.size(22.dp).clip(CircleShape).background(Brush.linearGradient(noteColors(friend.name))), contentAlignment = Alignment.Center) {
+                                        Text(friend.name.take(1).uppercase(), color = Color.White, fontWeight = FontWeight.Black, fontSize = 11.sp)
+                                        if (friend.profileImageUrl.isNotBlank()) AsyncImage(friend.profileImageUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize().clip(CircleShape))
+                                    }
+                                },
+                                label = { Text(friend.name.substringBefore(' ') + if (friend.username.isNotBlank()) "  @${friend.username.removePrefix("@")}" else "", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                }
+                // Mentions already in the draft, as removable chips.
+                Regex("""@[\p{L}\p{N}_.-]+""").findAll(draft).map { it.value }.distinct().toList().takeIf { it.isNotEmpty() }?.let { mentions ->
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        mentions.forEach { mention ->
+                            InputChip(
+                                selected = true, onClick = { draft = draft.replace(mention, "").replace(Regex(" {2,}"), " ").trimStart() },
+                                label = { Text(mention, fontSize = 12.sp, fontWeight = FontWeight.Bold) },
+                                trailingIcon = { Icon(Icons.Default.Close, "Remove mention", modifier = Modifier.size(14.dp)) }
+                            )
+                        }
+                    }
+                }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("😊 Feeling good", "😴 Sleepy", "📚 Studying", "🎧 Listening to music", "🍕 Hungry", "💼 Busy at work", "🏏 Watching the match", "✈️ Travelling", "🤒 Not well").forEach { mood ->
                         AssistChip(onClick = { draft = mood }, label = { Text(mood, fontSize = 12.sp) })
                     }
                 }
-                if (audioConfig != null && onPublishWithSound != null) {
+                if (audioReady) {
                     val picked = sound
                     if (picked != null) AudioTrackChip(picked.title, picked.artist, picked.artwork, picked.url, picked.source, onRemove = { AudioStreamPlayer.stop(); sound = null })
                     else OutlinedButton(onClick = { pickSound = true }, shape = CircleShape, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Default.MusicNote, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Add a sound to this note")
+                    }
+                } else {
+                    // Library off / not wired by the caller: say so instead of hiding the feature.
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .5f)).padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Default.MusicNote, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        Text("Music for notes is turned off right now.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -155,7 +273,7 @@ fun NotesStrip(
                     if (user.profileImageUrl.isNotBlank()) AsyncImage(user.profileImageUrl, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize().clip(CircleShape))
                 }
                 Text(user.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                Text(note.text, color = Color.White, fontWeight = FontWeight.Black, fontSize = 22.sp, lineHeight = 28.sp, textAlign = TextAlign.Center)
+                Text(highlightedNote(note.text), color = Color.White, fontWeight = FontWeight.Black, fontSize = 22.sp, lineHeight = 28.sp, textAlign = TextAlign.Center)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Schedule, null, tint = Color.White.copy(alpha = .8f), modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(5.dp))
@@ -202,7 +320,7 @@ fun NotesStrip(
 @Composable
 private fun NoteBubbleItem(
     name: String, image: String, initial: String, note: String, colors: List<Color>, live: Boolean,
-    spin: Float, bob: Float, showAdd: Boolean, online: Boolean = false, bubble: Boolean = true, onClick: () -> Unit
+    spin: Float, bob: Float, showAdd: Boolean, online: Boolean = false, bubble: Boolean = true, hasMusic: Boolean = false, onClick: () -> Unit
 ) {
     Column(Modifier.width(86.dp).clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally) {
         // People without a note keep the same height so every picture lines up.
@@ -210,10 +328,14 @@ private fun NoteBubbleItem(
             Modifier.graphicsLayer { translationY = bob * density }
                 .clip(RoundedCornerShape(16.dp))
                 .background(if (live) Brush.linearGradient(colors) else Brush.linearGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surfaceVariant)))
+                .border(1.dp, if (live) Color.White.copy(alpha = .4f) else MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
                 .padding(horizontal = 8.dp, vertical = 5.dp).widthIn(min = 44.dp, max = 86.dp),
             contentAlignment = Alignment.Center
         ) {
-            Text(note, color = if (live) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, lineHeight = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                if (hasMusic) Icon(Icons.Default.MusicNote, null, tint = Color.White, modifier = Modifier.size(11.dp))
+                Text(note, color = if (live) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, lineHeight = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+            }
         }
         if (bubble) Row(Modifier.padding(start = 10.dp).align(Alignment.Start)) {
             Box(Modifier.padding(top = 1.dp).size(6.dp).clip(CircleShape).background(if (live) colors.first() else MaterialTheme.colorScheme.surfaceVariant))
@@ -232,6 +354,11 @@ private fun NoteBubbleItem(
             } else if (online) Box(Modifier.align(Alignment.BottomEnd).size(14.dp).clip(CircleShape).background(MaterialTheme.colorScheme.background).padding(2.dp)) {
                 Box(Modifier.fillMaxSize().clip(CircleShape).background(Color(0xFF2EE86F)))
             }
+            if (hasMusic) Box(
+                Modifier.align(Alignment.BottomStart).size(20.dp).clip(CircleShape).background(Brush.linearGradient(colors))
+                    .border(2.dp, MaterialTheme.colorScheme.background, CircleShape),
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Default.MusicNote, "Note has a sound", tint = Color.White, modifier = Modifier.size(11.dp)) }
         }
         Spacer(Modifier.height(3.dp))
         Text(name, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
