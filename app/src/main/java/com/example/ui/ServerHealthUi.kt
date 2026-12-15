@@ -34,6 +34,8 @@ import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -317,6 +319,40 @@ fun AdminServerHealthPanel(users: List<User>) {
                     if (r.outdated && !WorkerRouter.isPrimary(r.url) && r != reports.first())
                         Text("Auto-fix active: traffic for this worker's services goes to the primary until it is updated.", fontSize = 11.sp, color = Color(0xFFEF6C00))
                 }
+            }
+        }
+
+        // ---- v6.3 public-profile backfill --------------------------------------------------
+        var backfillBusy by remember { mutableStateOf(false) }
+        var backfillResult by remember { mutableStateOf("") }
+        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = .45f)) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Shield, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Privacy split backfill (v6.3)", fontWeight = FontWeight.Bold)
+                }
+                Text("Copies every user's public profile (name, photo, bio, badges) into publicProfiles and phone hashes into phone_index. Run this once after updating the Worker, BEFORE publishing the new Firestore rules — see docs/RULES-PUBLISH-BN.md. Safe to run again.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Button(
+                    onClick = {
+                        backfillBusy = true; backfillResult = ""
+                        scope.launch {
+                            val (code, json) = runCatching { convoWorkerPost("admin", "/admin/backfill-public-profiles", org.json.JSONObject()) }
+                                .getOrElse { 0 to org.json.JSONObject().put("error", it.localizedMessage ?: "failed") }
+                            backfillResult = if (code in 200..299 && json.optBoolean("success")) {
+                                "Done: ${json.optInt("mirrored")} public profiles, ${json.optInt("phoneIndexed")} phone index entries (scanned ${json.optInt("scanned")} users)."
+                            } else "Failed: " + json.optString("error").ifBlank { "HTTP $code — update the Worker first" }
+                            backfillBusy = false
+                        }
+                    },
+                    enabled = !backfillBusy,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (backfillBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Icon(Icons.Default.PlayArrow, null)
+                    Spacer(Modifier.width(6.dp)); Text("Run backfill now")
+                }
+                if (backfillResult.isNotBlank()) Text(backfillResult, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
 

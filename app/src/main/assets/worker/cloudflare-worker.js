@@ -12,10 +12,10 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 55;
+const WORKER_API_VERSION = 56;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
-const WORKER_RELEASE = "5.0.0";
+const WORKER_RELEASE = "6.3.0";
 
 // Optional extra data forwarded to the device (rich image notifications, group calls, …).
 const PUSH_EXTRA_KEYS = ["imageUrl", "roomId", "groupId", "groupName", "memberIds", "videoCall", "probeId", "chatId", "previewKind", "recipientUid"];
@@ -1021,7 +1021,7 @@ export default {
       if (!/^[A-Za-z0-9_-]{4,160}$/.test(postId)) return htmlResponse("Invalid post link", 400);
       try {
         const post = await firestoreGet(env, `posts/${postId}`);
-        if (!post) return htmlResponse("Post not found", 404);
+        if (!post || post.isPrivate === true) return htmlResponse("Post not found", 404);
         const title = escapeHtml(post.title || `${post.senderName || "Someone"} on Convo Chat`);
         const description = escapeHtml(String(post.text || "Open this post in Convo Chat").slice(0,240));
         const image = escapeHtml(post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : "") || "");
@@ -1256,7 +1256,7 @@ export default {
 
     try {
       const payload = await request.json();
-      const { token, title, body, senderId, senderName, senderProfileUrl, notificationType, targetId, timestamp } = payload;
+      let { token, title, body, senderId, senderName, senderProfileUrl, notificationType, targetId, timestamp } = payload;
 
       // 1. Parse Firebase Service Account Key
       if (!env.FIREBASE_SERVICE_ACCOUNT) {
@@ -1506,12 +1506,65 @@ export default {
         })) });
       }
 
+      // ---- Admin: one-time public-profile backfill (v6.3 split) ---------------------
+      // Copies the public field subset of every users/{uid} into
+      // publicProfiles/{uid} and phoneHash into phone_index/{hash}, using the
+      // service account. Run once after updating the Worker + app, BEFORE
+      // publishing the hardened rules, so dormant users stay in the directory.
+      if (path === "/admin/backfill-public-profiles") {
+        if (!isAdminCaller) return jsonResponse({ error: "Admin only" }, 403);
+        const publicKeys = ["uid","name","username","profileImageUrl","coverImageUrl","coverScale","coverOffsetY","bio","pronouns","professionalTitle","activeProfileType","publicContactEmail","socialLinks","createdAt","role","isPremium","premiumPlan","premiumUntil","staffRole","staffTitle","profileHidden","profileVisibility","friends","followers","following","followerGrowth","awayReplyEnabled","awayReplyText","awayReplyUntil"];
+        const { a, t } = await fsAuth(env);
+        let pageToken = "";
+        let scanned = 0, mirrored = 0, indexed = 0;
+        do {
+          const listUrl = `https://firestore.googleapis.com/v1/projects/${a.project_id}/databases/(default)/documents/users?pageSize=200` + (pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "");
+          const r = await fetch(listUrl, { headers: { Authorization: `Bearer ${t}` } });
+          if (!r.ok) return jsonResponse({ error: `Firestore list ${r.status}` }, 502);
+          const d = await r.json();
+          pageToken = d.nextPageToken || "";
+          for (const doc of (d.documents || [])) {
+            const uid = String(doc.name || "").split("/").pop();
+            const data = Object.fromEntries(Object.entries(doc.fields || {}).map(([k, v]) => [k, fromFV(v)]));
+            scanned++;
+            if (!uid) continue;
+            const pub = { uid, publicProfileVersion: 1, updatedAt: Date.now() };
+            for (const k of publicKeys) if (data[k] !== undefined) pub[k] = data[k];
+            if (!pub.username) pub.username = uid;
+            if (!pub.name) pub.name = String(data.displayName || pub.username);
+            await firestoreSet(env, `publicProfiles/${uid}`, pub).then(() => mirrored++).catch(() => {});
+            if (typeof data.phoneHash === "string" && data.phoneHash.length >= 32) {
+              await firestoreSet(env, `phone_index/${data.phoneHash}`, { uid, updatedAt: Date.now() }).then(() => indexed++).catch(() => {});
+            }
+            if (typeof data.fcmToken === "string" && data.fcmToken.length > 20) {
+              const existing = await firestoreGet(env, `fcm_tokens/${uid}`).catch(() => null);
+              if (!existing || !existing.token) {
+                await firestoreSet(env, `fcm_tokens/${uid}`, { token: data.fcmToken, updatedAt: Date.now(), platform: "android" }).catch(() => {});
+              }
+            }
+          }
+        } while (pageToken);
+        return jsonResponse({ success: true, scanned, mirrored, phoneIndexed: indexed });
+      }
+
       if (path === "/admin/push") {
         if (!(await callerCan(env, caller, "announce"))) return jsonResponse({ error: "Admin only" }, 403);
-        const tokens = [...new Set((Array.isArray(payload.tokens) ? payload.tokens : []).map(String).filter(t => t.length > 20))].slice(0, 500);
+        // v6.3: prefer uids — device tokens are resolved server-side and never
+        // need to be readable by any client. Legacy token lists still work.
+        let tokens = [...new Set((Array.isArray(payload.tokens) ? payload.tokens : []).map(String).filter(t => t.length > 20))].slice(0, 500);
+        const targetUids = [...new Set((Array.isArray(payload.uids) ? payload.uids : []).map(String).filter(u => /^[A-Za-z0-9_-]{6,180}$/.test(u)))].slice(0, 500);
+        if (targetUids.length) {
+          const resolved = await Promise.all(targetUids.map(async uid => {
+            const tokDoc = await firestoreGet(env, `fcm_tokens/${uid}`).catch(() => null);
+            if (tokDoc && typeof tokDoc.token === "string" && tokDoc.token.length > 20) return tokDoc.token;
+            const profile = await firestoreGet(env, `users/${uid}`).catch(() => null);
+            return profile && typeof profile.fcmToken === "string" ? profile.fcmToken : "";
+          }));
+          tokens = [...new Set(resolved.filter(t => t.length > 20))];
+        }
         const pushTitle = String(payload.title || "Convo Chat").slice(0, 120);
         const pushBody = String(payload.body || "").slice(0, 500);
-        if (!tokens.length || !pushBody) return jsonResponse({ error: "tokens and body required" }, 400);
+        if (!tokens.length || !pushBody) return jsonResponse({ error: "uids (or tokens) and body required" }, 400);
         const accessToken = await getGoogleAccessToken(clientEmail, privateKeyPem);
         let accepted = 0;
         for (let i = 0; i < tokens.length; i += 25) {
@@ -2117,6 +2170,33 @@ export default {
           status: upstream.status,
           headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "Cache-Control": "no-store" }
         });
+      }
+
+      // v6.3 push-by-uid: when recipientUid is present the device token is
+      // resolved here with the service account and any client-supplied token
+      // is ignored, so a sender can no longer push to an arbitrary token or
+      // spoof senderName/avatar. Blocked/banned checks happen server-side.
+      if ((path === "/" || path === "/send" || path === "/push") && payload.recipientUid) {
+        const recipientUid = String(payload.recipientUid);
+        if (!/^[A-Za-z0-9_-]{6,180}$/.test(recipientUid)) return jsonResponse({ error: "Invalid recipientUid" }, 400);
+        const allowedTypes = new Set(["app_update", "group_message", "media_reaction", "message_accepted", "message_request", "new_reel", "post_tag", "premium_gift", "premium_revoked", "story_view", "message", "incoming_call", "incoming_video_call", "call_cancelled", "group_call", "online_alert", "gateway_test", "friend_request", "friend_accepted", "new_follower", "mention", "group_added", "post_like", "post_comment", "story_reaction", "activity", "admin_broadcast"]);
+        if (notificationType && !allowedTypes.has(String(notificationType))) return jsonResponse({ error: "Unknown notificationType" }, 400);
+        const [recipient, senderProfile] = await Promise.all([
+          firestoreGet(env, `users/${recipientUid}`).catch(() => null),
+          firestoreGet(env, `users/${caller.sub}`).catch(() => null)
+        ]);
+        if (senderProfile && senderProfile.banned === true) return jsonResponse({ error: "Account banned" }, 403);
+        if (recipient && Array.isArray(recipient.blockedUsers) && recipient.blockedUsers.includes(caller.sub) && recipientUid !== caller.sub) {
+          return jsonResponse({ success: false, skipped: true, code: "BLOCKED" }, 200);
+        }
+        if (senderProfile) {
+          if (senderProfile.name) senderName = String(senderProfile.name).slice(0, 80);
+          if (senderProfile.profileImageUrl) senderProfileUrl = String(senderProfile.profileImageUrl).slice(0, 600);
+        }
+        const tokDoc = await firestoreGet(env, `fcm_tokens/${recipientUid}`).catch(() => null);
+        token = (tokDoc && typeof tokDoc.token === "string" && tokDoc.token.length > 20)
+          ? tokDoc.token
+          : (recipient && typeof recipient.fcmToken === "string" ? recipient.fcmToken : "");
       }
 
       if (!token || !title || !body) {

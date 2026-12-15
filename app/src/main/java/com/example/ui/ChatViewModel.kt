@@ -370,7 +370,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val hasMorePosts: StateFlow<Boolean> = _hasMorePosts.asStateFlow()
     private var postsPageCursor: DocumentSnapshot? = null
     private var postsHeadListener: ListenerRegistration? = null
+    private var ownPrivatePostsListener: ListenerRegistration? = null
     private val loadedPagedPosts = linkedMapOf<String, Post>()
+    private val ownPrivatePosts = linkedMapOf<String, Post>()
     private var postsPageGeneration = 0
     private val postsPageSize = 30
 
@@ -1712,7 +1714,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
         val firestore = FirebaseFirestore.getInstance(); val batch = firestore.batch()
         batch.update(firestore.collection("premium_requests").document(request.id), mapOf("status" to if (approve) "approved" else "rejected", "reviewedAt" to now, "reviewedBy" to admin.uid, "adminNote" to note.take(500)))
-        if (approve) batch.update(firestore.collection("users").document(request.userId), mapOf("isPremium" to true, "premiumPlan" to request.plan, "premiumUntil" to until, "premiumApprovedAt" to now))
+        if (approve) {
+            batch.update(firestore.collection("users").document(request.userId), mapOf("isPremium" to true, "premiumPlan" to request.plan, "premiumUntil" to until, "premiumApprovedAt" to now))
+            com.example.data.PublicProfile.syncFields(request.userId, mapOf("isPremium" to true, "premiumPlan" to request.plan, "premiumUntil" to until))
+        }
         batch.commit().addOnSuccessListener {
             createActivityNotification(request.userId, if (approve) "premium_approved" else "premium_rejected", request.id, if (approve) "আপনার Convo Chat Premium চালু হয়েছে " else "Premium request was not approved")
             onComplete(true)
@@ -1723,7 +1728,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val admin = FirebaseAuth.getInstance().currentUser ?: return onComplete(false)
         if (!staffCan("premium") || days !in 1..365 || userIds.isEmpty()) return onComplete(false)
         val now = System.currentTimeMillis(); val firestore = FirebaseFirestore.getInstance(); val batch = firestore.batch()
-        userIds.distinct().take(100).forEach { uid -> batch.update(firestore.collection("users").document(uid), mapOf("isPremium" to true, "premiumPlan" to "gift", "premiumUntil" to now + days * 86_400_000L, "premiumApprovedAt" to now, "premiumSource" to "admin_gift")) }
+        userIds.distinct().take(100).forEach { uid ->
+            batch.update(firestore.collection("users").document(uid), mapOf("isPremium" to true, "premiumPlan" to "gift", "premiumUntil" to now + days * 86_400_000L, "premiumApprovedAt" to now, "premiumSource" to "admin_gift"))
+            com.example.data.PublicProfile.syncFields(uid, mapOf("isPremium" to true, "premiumPlan" to "gift", "premiumUntil" to now + days * 86_400_000L))
+        }
         batch.commit().addOnSuccessListener { userIds.distinct().take(100).forEach { createActivityNotification(it, "premium_gift", "gift_$now", "ADMIN RAKIB gifted you $days days of Convo Chat Premium") }; onComplete(true) }.addOnFailureListener { onComplete(false) }
     }
 
@@ -1731,6 +1739,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val admin = FirebaseAuth.getInstance().currentUser ?: return onComplete(false)
         if (!staffCan("premium")) return onComplete(false)
         FirebaseFirestore.getInstance().collection("users").document(uid).update(mapOf("isPremium" to false, "premiumPlan" to "", "premiumUntil" to 0L, "premiumSource" to "revoked"))
+        com.example.data.PublicProfile.syncFields(uid, mapOf("isPremium" to false, "premiumPlan" to "", "premiumUntil" to 0L))
             .addOnSuccessListener { createActivityNotification(uid, "premium_revoked", uid, "Your Premium access was cancelled by ADMIN RAKIB"); onComplete(true) }.addOnFailureListener { onComplete(false) }
     }
 
@@ -2289,7 +2298,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 users.get().addOnCompleteListener { task ->
                     val exists = task.isSuccessful && task.result?.exists() == true
                     if (exists) {
-                        if (hash.isNotBlank()) users.set(mapOf("phoneHash" to hash), SetOptions.merge())
+                        if (hash.isNotBlank()) {
+                            users.set(mapOf("phoneHash" to hash), SetOptions.merge())
+                            com.example.data.PublicProfile.syncPhoneIndex(hash, uid)
+                        }
                         finish()
                     } else {
                         val now = System.currentTimeMillis()
@@ -2302,7 +2314,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             phoneHash = hash
                         )
                         users.set(newUser)
-                            .addOnSuccessListener { _currentUserState.value = newUser; finish() }
+                            .addOnSuccessListener { _currentUserState.value = newUser; com.example.data.PublicProfile.sync(newUser); finish() }
                             .addOnFailureListener { e ->
                                 _authLoading.value = false
                                 _authError.value = "Failed to save profile: ${e.localizedMessage}"
@@ -2327,6 +2339,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         FirebaseFirestore.getInstance().collection("users").document(uid)
             .set(mapOf("phoneHash" to hash), SetOptions.merge())
             .addOnSuccessListener {
+                com.example.data.PublicProfile.syncPhoneIndex(hash, uid)
                 _currentUserState.value = _currentUserState.value?.copy(phoneHash = hash)
                 onDone(true)
             }
@@ -2384,6 +2397,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             FirebaseFirestore.getInstance().collection("users").document(uid)
                                 .set(newUser)
                                 .addOnSuccessListener {
+                                    com.example.data.PublicProfile.sync(newUser)
                                     AccountCredentialVault.save(getApplication(), email, password)
                                     retrieveFCMTokenAndStore(uid)
                                     _currentUserState.value = newUser
@@ -2498,6 +2512,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val firestore = FirebaseFirestore.getInstance()
                 // Recipient routing token is kept on the user profile as requested so an
                 // authenticated sender can include it directly in the Worker POST body.
+                // Private token doc the Worker reads server-side (owner-only rules).
+                firestore.collection("fcm_tokens").document(uid)
+                    .set(mapOf("token" to token, "updatedAt" to System.currentTimeMillis(), "platform" to "android"), SetOptions.merge())
                 firestore.collection("users").document(uid)
                     .update(mapOf("fcmToken" to token, "fcmTokenUpdatedAt" to System.currentTimeMillis()))
                     .addOnSuccessListener {
@@ -2543,6 +2560,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         premiumApprovedAt = document.getLong("premiumApprovedAt") ?: parsed.premiumApprovedAt
                     )
                     _currentUserState.value = liveUser
+                    // v6.3 migration: keep the public mirror in step with the
+                    // canonical profile (idempotent, throttled inside).
+                    com.example.data.PublicProfile.sync(liveUser)
                     rememberAccount(liveUser)
                     refreshStaffAccess(liveUser)
                 }
@@ -2688,7 +2708,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadAllUsers() {
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid ?: return
         allUsersListener?.remove()
-        allUsersListener = FirebaseFirestore.getInstance().collection("users")
+        // v6.3 split: normal users read the public mirror (no dob/token/phone
+        // hash/device fields). Admin/staff keep reading canonical `users` so
+        // copilot/insights/broadcast keep their private-field data.
+        val directoryCollection = if (isCurrentAdmin() || staffCan("users")) "users" else com.example.data.PublicProfile.COLLECTION
+        allUsersListener = FirebaseFirestore.getInstance().collection(directoryCollection)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e("FIRESTORE", "Listen failed: ${error.message}")
@@ -2740,6 +2764,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         if (display != person.profileImageUrl) allUsersList[index] = person.copy(profileImageUrl = display)
                     }
                     _usersState.value = allUsersList
+                    if (allUsersList.isEmpty() && directoryCollection != "users") {
+                        // Transition fallback: nobody has mirrored yet (old rules
+                        // still deployed). One-shot read of canonical profiles;
+                        // after rules publish this fails silently and the mirror
+                        // (filled by migration-on-login + admin backfill) is used.
+                        FirebaseFirestore.getInstance().collection("users").get()
+                            .addOnSuccessListener { legacy ->
+                                if (_usersState.value.isNotEmpty()) return@addOnSuccessListener
+                                val legacyUsers = legacy.documents.mapNotNull { doc ->
+                                    runCatching { doc.toObject(User::class.java) }.getOrNull()
+                                }.filter { it.uid.isNotBlank() && it.uid != currentUid }
+                                if (legacyUsers.isNotEmpty()) {
+                                    _usersState.value = legacyUsers
+                                    val blocked = _currentUserState.value?.blockedUsers ?: emptyList()
+                                    _filteredUsersState.value = legacyUsers.filter { user ->
+                                        !blocked.contains(user.uid) && isUserDiscoverable(user, currentUid)
+                                    }
+                                }
+                            }
+                    }
 
                     val myBlocked = _currentUserState.value?.blockedUsers ?: emptyList()
                     val filteredList = allUsersList.filter { user ->
@@ -3798,24 +3842,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** token → uid it was resolved for, so every push can carry who it is addressed to. */
     private val fcmTokenOwners = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    private companion object {
+        /** Marker passed instead of a recipient token; see withUserFcmToken. */
+        const val RECIPIENT_UID_PREFIX = "uid:"
+    }
+
     private fun withUserFcmToken(uid: String, knownToken: String = "", onToken: (String) -> Unit) {
-        if (knownToken.isNotBlank()) {
+        // v6.3: senders no longer read the recipient's FCM token (it is private
+        // now). The Worker resolves the token server-side from recipientUid.
+        // A known token is only ever our own (admin self-test) or a stale value
+        // from an old directory object; when we have none we pass a uid marker
+        // that triggerFcmGatewayNotification turns into recipientUid + no token.
+        if (knownToken.isNotBlank() && uid == FirebaseAuth.getInstance().currentUser?.uid) {
             fcmTokenOwners[knownToken] = uid
             onToken(knownToken)
             return
         }
-        FirebaseFirestore.getInstance().collection("users").document(uid).get()
-            .addOnSuccessListener { document ->
-                val token = document.getString("fcmToken").orEmpty()
-                if (token.isBlank()) {
-                    Log.w("FCM_GATEWAY", "Recipient $uid has no FCM token")
-                    _gatewayHealth.value = GatewayHealth(message = "Recipient has not registered an FCM token yet")
-                } else { fcmTokenOwners[token] = uid; onToken(token) }
-            }
-            .addOnFailureListener {
-                Log.e("FCM_GATEWAY", "Could not load recipient token: ${it.message}")
-                _gatewayHealth.value = GatewayHealth(message = "Could not load recipient notification token")
-            }
+        onToken(RECIPIENT_UID_PREFIX + uid)
     }
 
 
@@ -3880,16 +3923,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             onResult(null)
             return
         }
-        FirebaseFirestore.getInstance().collection("users").document(cleanUid).get()
+        // Public mirror first (works after rules hardening); canonical doc is
+        // the transition fallback for profiles that have not mirrored yet.
+        FirebaseFirestore.getInstance().collection(com.example.data.PublicProfile.COLLECTION).document(cleanUid).get()
             .addOnSuccessListener { document ->
                 val user = if (document.exists()) {
                     runCatching { document.toObject(User::class.java) }.getOrNull()
                 } else null
-                onResult(user)
+                if (user != null) onResult(user) else {
+                    FirebaseFirestore.getInstance().collection("users").document(cleanUid).get()
+                        .addOnSuccessListener { legacy ->
+                            onResult(if (legacy.exists()) runCatching { legacy.toObject(User::class.java) }.getOrNull() else null)
+                        }
+                        .addOnFailureListener { onResult(null) }
+                }
             }
-            .addOnFailureListener { error ->
-                Log.w("PROFILE_LOOKUP", "Could not load scanned profile: ${error.message}")
-                onResult(null)
+            .addOnFailureListener {
+                FirebaseFirestore.getInstance().collection("users").document(cleanUid).get()
+                    .addOnSuccessListener { legacy ->
+                        onResult(if (legacy.exists()) runCatching { legacy.toObject(User::class.java) }.getOrNull() else null)
+                    }
+                    .addOnFailureListener { error ->
+                        Log.w("PROFILE_LOOKUP", "Could not load scanned profile: ${error.message}")
+                        onResult(null)
+                    }
             }
     }
 
@@ -3917,6 +3974,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             "followerGrowth" to FieldValue.increment(if (following) -1L else 1L)
         ))
         batch.commit().addOnSuccessListener {
+            // Mirror the social lists to the public docs (best-effort).
+            val pub = firestore.collection(com.example.data.PublicProfile.COLLECTION)
+            pub.document(me.uid).set(mapOf("following" to if (following) FieldValue.arrayRemove(target.uid) else FieldValue.arrayUnion(target.uid)), SetOptions.merge())
+            pub.document(target.uid).set(mapOf(
+                "followers" to if (following) FieldValue.arrayRemove(me.uid) else FieldValue.arrayUnion(me.uid),
+                "followerGrowth" to FieldValue.increment(if (following) -1L else 1L)
+            ), SetOptions.merge())
             if (!following) createActivityNotification(target.uid, "new_follower", me.uid, "started following you")
         }
     }
@@ -3936,6 +4000,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             batch.update(firestore.collection("users").document(request.senderId), "friends", FieldValue.arrayUnion(myUid))
             batch.delete(firestore.collection("friend_requests").document(request.id))
             batch.commit().addOnSuccessListener {
+                val pub = firestore.collection(com.example.data.PublicProfile.COLLECTION)
+                pub.document(myUid).set(mapOf("friends" to FieldValue.arrayUnion(request.senderId)), SetOptions.merge())
+                pub.document(request.senderId).set(mapOf("friends" to FieldValue.arrayUnion(myUid)), SetOptions.merge())
                 _currentUserState.value = _currentUserState.value?.copy(
                     friends = (_currentUserState.value?.friends.orEmpty() + request.senderId).distinct()
                 )
@@ -4426,6 +4493,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     awayReplyUntil = awayReplyUntil ?: _currentUserState.value?.awayReplyUntil ?: 0L,
                     socialLinks = socialLinks ?: _currentUserState.value?.socialLinks.orEmpty()
                 )
+                _currentUserState.value?.let { com.example.data.PublicProfile.sync(it) }
                 onSuccess()
             }
             .addOnFailureListener { e ->
@@ -4958,7 +5026,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val authUser = FirebaseAuth.getInstance().currentUser ?: return
         // Captured synchronously: several accounts on one phone share a token, so the owner
         // must be read before another lookup can overwrite it.
-        val recipientUid = fcmTokenOwners[targetToken].orEmpty()
+        val recipientUid = if (targetToken.startsWith(RECIPIENT_UID_PREFIX)) {
+            targetToken.removePrefix(RECIPIENT_UID_PREFIX)
+        } else fcmTokenOwners[targetToken].orEmpty()
+        val wireToken = if (targetToken.startsWith(RECIPIENT_UID_PREFIX)) "" else targetToken
         authUser.getIdToken(false).addOnSuccessListener { tokenResult ->
             val callerToken = tokenResult.token ?: return@addOnSuccessListener
             viewModelScope.launch {
@@ -4972,7 +5043,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val formattedTime = sdf.format(Date())
 
                 val jsonObject = JSONObject().apply {
-                    put("token", targetToken)
+                    put("token", wireToken)
                     put("title", if (notificationType == "message") "Convo Chat • $senderName" else "$senderName • Convo Chat")
                     put("body", messageBody)
                     put("text", messageBody)
@@ -4983,7 +5054,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     put("targetId", targetId)
                     put("timestamp", System.currentTimeMillis())
                     put("formattedTime", formattedTime)
-                    if (recipientUid.isNotBlank() && notificationType != "gateway_test") {
+                    if (recipientUid.isNotBlank()) {
                         put("recipientUid", recipientUid)
                         // Older Workers only forward whitelisted keys; chatId is one of them.
                         if (!extraData.containsKey("chatId") && senderId.isNotBlank() && senderId != recipientUid) {
@@ -5472,12 +5543,32 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val generation = ++postsPageGeneration
         postsHeadListener?.remove()
         postsHeadListener = null
+        ownPrivatePostsListener?.remove()
+        ownPrivatePosts.clear()
+        // Own private posts: rules only let the author read them, so they are
+        // listened separately and merged into the feed locally.
+        val myUidForPosts = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+        if (myUidForPosts.isNotBlank()) {
+            ownPrivatePostsListener = FirebaseFirestore.getInstance().collection("posts")
+                .whereEqualTo("senderId", myUidForPosts)
+                .whereEqualTo("isPrivate", true)
+                .limit(50)
+                .addSnapshotListener { snapshot, error ->
+                    if (generation != postsPageGeneration || error != null || snapshot == null) return@addSnapshotListener
+                    ownPrivatePosts.clear()
+                    snapshot.documents.forEach { doc ->
+                        parsePostDocument(doc, myUidForPosts, emptyList())?.let { ownPrivatePosts[doc.id] = it }
+                    }
+                    publishPagedPosts()
+                }
+        }
         postsPageCursor = null
         loadedPagedPosts.clear()
         _loadingMorePosts.value = false
         _hasMorePosts.value = true
 
         postsHeadListener = FirebaseFirestore.getInstance().collection("posts")
+            .whereEqualTo("isPrivate", false)
             .orderBy("timestamp", Query.Direction.DESCENDING)
             .limit(postsPageSize.toLong())
             .addSnapshotListener { snapshot, error ->
@@ -5505,6 +5596,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _loadingMorePosts.value = true
         val generation = postsPageGeneration
         FirebaseFirestore.getInstance().collection("posts")
+            .whereEqualTo("isPrivate", false)
             .orderBy("timestamp", Query.Direction.DESCENDING)
             .startAfter(cursor)
             .limit(postsPageSize.toLong())
@@ -5529,7 +5621,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun publishPagedPosts() {
-        val list = loadedPagedPosts.values.sortedByDescending { it.timestamp }
+        val list = (loadedPagedPosts.values + ownPrivatePosts.values)
+            .distinctBy { it.id }.sortedByDescending { it.timestamp }
         _postsState.value = list
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { cacheDao.insertPosts(list.map { CachedPost.fromPost(it) }) }
@@ -5808,7 +5901,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         groupsListener?.remove()
+        val groupsUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         groupsListener = FirebaseFirestore.getInstance().collection("groups")
+            .whereArrayContains("members", groupsUid)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     Log.e("FIRESTORE_GROUPS", "Load groups failed: ${error.message}")

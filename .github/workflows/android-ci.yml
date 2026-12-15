@@ -73,6 +73,7 @@ jobs:
       - name: Bundle the latest Worker code into the app
         run: |
           node --check cloudflare-worker.js
+          node --check firechat-fcm-worker.js
           mkdir -p app/src/main/assets/worker
           cp cloudflare-worker.js app/src/main/assets/worker/cloudflare-worker.js
 
@@ -131,6 +132,7 @@ jobs:
       - name: Bundle the latest Worker code into the app
         run: |
           node --check cloudflare-worker.js
+          node --check firechat-fcm-worker.js
           mkdir -p app/src/main/assets/worker
           cp cloudflare-worker.js app/src/main/assets/worker/cloudflare-worker.js
 
@@ -192,6 +194,16 @@ jobs:
             app/build/outputs/apk/release/${{ env.APK_NAME }}.sha256
           if-no-files-found: error
           retention-days: 30
+
+      # v6.3: R8 mapping must be archived with every release so crash traces
+      # from the minified build can be deobfuscated. Never committed to git.
+      - name: Upload R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: Convo-Chat-v${{ env.APP_VERSION }}-r8-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 90
 
       # v6.2: also publish the APK as a GitHub Release on main, so the download
       # link does not expire with the 30-day artifact retention.

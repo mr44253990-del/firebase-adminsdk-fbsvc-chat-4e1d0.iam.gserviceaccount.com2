@@ -4,6 +4,40 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AA. Version 6.3.0 "Locked & Light" — rules hardening + R8 (2026-12-15)
+
+Publish order + rollback: `docs/RULES-PUBLISH-BN.md`. **Rules protect nothing
+until the admin publishes them in the Firebase Console.**
+
+**Profile split:** `publicProfiles/{uid}` public mirror (name/avatar/bio/badges/
+social lists; no dob/fcmToken/phoneHash/blockedUsers/device/MFA/ban);
+`users/{uid}` owner+admin/staff read only. Directory reads the mirror (admin/
+staff keep canonical), migration-on-login + admin backfill endpoint/button,
+badge fields rule-checked against canonical doc. `phone_index/{hash}` get-only
+contact discovery. `fcm_tokens/{uid}` owner-write, no client read.
+
+**Push-by-uid (Worker API 56):** Worker resolves recipient token server-side,
+ignores client token when recipientUid present, overrides sender name/avatar
+from caller profile, blocked/banned checks, notification-type allowlist.
+Admin broadcast by uid. Client away-reply impersonation removed (Worker does
+it). Private posts author-only in rules + Worker /post 404; feed queries
+isPrivate==false (composite index in firestore.indexes.json) + own-private
+listener. Groups listener whereArrayContains; group membership/admin rules;
+poll counter step validation; request/notification field validation;
+admin email_verified required.
+
+**RTDB:** DM member self-join hole closed, message senderId bound to auth,
+edit/delete own only, unread increment-by-1, status validation, call identity
+immutable, group-call member removal host-only, signal `from` bound,
+groupVoiceRecording rule added (was always denied), reactions cannot be forged.
+
+**R8:** minify + shrinkResources ON. Keep rules: com.example.data.** (Firebase
+models), org.webrtc.**, Signature attributes. CI archives mapping.txt (90d).
+
+🔧 Admin steps: update Worker → install v6.3 → run backfill → create posts
+index → publish firestore.rules → publish database.rules.json → checklist.
+📱 NOT tested on a real phone yet. Old (≤6.2) clients degrade after publish.
+
 ## Z. Version 6.2.0 "Smart & Safe" (2026-12-15)
 
 Full research record: `docs/RESEARCH-2026-12-15.md` (3-agent audit: code/design/security).

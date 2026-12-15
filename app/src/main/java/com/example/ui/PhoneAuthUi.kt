@@ -365,10 +365,31 @@ object ContactMatches {
         }
         val found = LinkedHashSet<String>()
         val db = FirebaseFirestore.getInstance()
-        for (chunk in hashes.filter { it.isNotBlank() }.chunked(30)) {
-            runCatching {
-                db.collection("users").whereIn("phoneHash", chunk).get().awaitTask().documents
-                    .mapNotNull { it.id.takeIf { id -> id != myUid } }.forEach { found += it }
+        // v6.3: phone_index/{hash} single-doc gets (rules deny list/query, so
+        // hashes cannot be bulk-dumped). Parallel in bounded chunks.
+        val cleanHashes = hashes.filter { it.isNotBlank() }
+        for (chunk in cleanHashes.chunked(60)) {
+            val uids = kotlinx.coroutines.coroutineScope {
+                chunk.map { hash ->
+                    kotlinx.coroutines.async {
+                        runCatching {
+                            db.collection("phone_index").document(hash).get().awaitTask()
+                                .getString("uid")?.takeIf { it.isNotBlank() && it != myUid }
+                        }.getOrNull()
+                    }
+                }.mapNotNull { it.await() }
+            }
+            found += uids
+        }
+        if (found.isEmpty()) {
+            // Transition fallback for users who have not opened the new app yet
+            // (their phone_index entry does not exist). After rules publish the
+            // users query is denied and this silently finds nothing.
+            for (chunk in cleanHashes.chunked(30)) {
+                runCatching {
+                    db.collection("users").whereIn("phoneHash", chunk).get().awaitTask().documents
+                        .mapNotNull { it.id.takeIf { id -> id != myUid } }.forEach { found += it }
+                }
             }
         }
         _uids.value = found

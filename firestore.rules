@@ -1,61 +1,160 @@
 rules_version = '2';
+// Convo Chat hardened rules (v6.3.0, 2026-12-15).
+//
+// Profile split: users/{uid} is the canonical COMPLETE profile and is readable
+// only by its owner and admin/staff. publicProfiles/{uid} is the public mirror
+// (name/avatar/bio/badges/social lists — no dob, fcmToken, phoneHash,
+// blockedUsers, device info, MFA or ban fields) that the directory reads.
+// Publish order matters — see docs/RULES-PUBLISH-BN.md. These rules do nothing
+// until the admin publishes them in the Firebase Console.
 service cloud.firestore {
   match /databases/{database}/documents {
     function signedIn() { return request.auth != null; }
     function owner(uid) { return signedIn() && request.auth.uid == uid; }
-    function isAdmin() { return signedIn() && request.auth.token.email == 'mr4425390@gmail.com'; }
+    // Admin = the owner's verified Google/e-mail account. email_verified stops
+    // an unverified password account with the same address from becoming admin.
+    function isAdmin() {
+      return signedIn()
+        && request.auth.token.email == 'mr4425390@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
     // Sub-admins (staff): the admin sets users/{uid}.staffRole = 'sub_admin' + staffPermissions.
     function staffCan(permission) {
       return signedIn() && (isAdmin() || (
-        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('staffRole', '') == 'sub_admin'
+        exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('staffRole', '') == 'sub_admin'
         && permission in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('staffPermissions', [])));
     }
+    // Badge fields in the public mirror must match the canonical profile, so a
+    // client cannot fake Premium / verified / staff badges in publicProfiles.
+    function badgeMatches(uid) {
+      let canonical = get(/databases/$(database)/documents/users/$(uid)).data;
+      return exists(/databases/$(database)/documents/users/$(uid))
+        && request.resource.data.get('role', 'user') == canonical.get('role', 'user')
+        && request.resource.data.get('isPremium', false) == canonical.get('isPremium', false)
+        && request.resource.data.get('premiumPlan', '') == canonical.get('premiumPlan', '')
+        && request.resource.data.get('premiumUntil', 0) == canonical.get('premiumUntil', 0)
+        && request.resource.data.get('staffRole', '') == canonical.get('staffRole', '')
+        && request.resource.data.get('staffTitle', '') == canonical.get('staffTitle', '');
+    }
+    function publicKeysOnly() {
+      return request.resource.data.keys().hasOnly([
+        'uid', 'name', 'username', 'profileImageUrl', 'coverImageUrl', 'coverScale',
+        'coverOffsetY', 'bio', 'pronouns', 'professionalTitle', 'activeProfileType',
+        'publicContactEmail', 'socialLinks', 'createdAt', 'role', 'isPremium',
+        'premiumPlan', 'premiumUntil', 'staffRole', 'staffTitle', 'profileHidden',
+        'profileVisibility', 'friends', 'followers', 'following', 'followerGrowth',
+        'awayReplyEnabled', 'awayReplyText', 'awayReplyUntil',
+        'publicProfileVersion', 'updatedAt'
+      ]);
+    }
 
+    // ---- Canonical profile: owner + admin/staff only -------------------------
     match /users/{uid} {
-      allow read: if signedIn();
-      allow create: if owner(uid)
+      allow read: if owner(uid) || isAdmin() || staffCan('users');
+      allow create: if isAdmin() || (owner(uid)
         && request.resource.data.get('staffRole', '') == ''
         && request.resource.data.get('staffPermissions', []).size() == 0
         && request.resource.data.get('mfaEnabled', false) == false
-        && (request.resource.data.role == null || request.resource.data.role == 'user' || request.auth.token.email == 'mr4425390@gmail.com')
-        && (request.resource.data.isPremium == null || request.resource.data.isPremium == false ||
-          (request.resource.data.isPremium == true && request.resource.data.premiumPlan == 'trial'
-            && request.resource.data.premiumTrialClaimed == true && request.resource.data.premiumSource == 'signup_trial'
-            && request.resource.data.premiumUntil <= request.time.toMillis() + 1211400000));
-      allow delete: if owner(uid);
+        && request.resource.data.get('banned', false) == false
+        && (request.resource.data.get('role', 'user') == 'user')
+        && (request.resource.data.get('isPremium', false) == false ||
+          (request.resource.data.get('isPremium', false) == true && request.resource.data.get('premiumPlan', '') == 'trial'
+            && request.resource.data.get('premiumTrialClaimed', false) == true && request.resource.data.get('premiumSource', '') == 'signup_trial'
+            && request.resource.data.get('premiumUntil', 0) <= request.time.toMillis() + 1211400000)));
+      allow delete: if owner(uid) || isAdmin();
       allow update: if (owner(uid)
-        && request.resource.data.role == resource.data.role
-        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPremium', 'premiumPlan', 'premiumUntil', 'premiumApprovedAt', 'premiumTrialClaimed', 'premiumSource', 'staffRole', 'staffPermissions', 'staffTitle', 'mfaEnabled', 'mfaMethod', 'banned', 'forceLogoutAt']))
+        && request.resource.data.get('role', 'user') == resource.data.get('role', 'user')
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isPremium', 'premiumPlan', 'premiumUntil', 'premiumApprovedAt', 'premiumTrialClaimed', 'premiumSource', 'staffRole', 'staffPermissions', 'staffTitle', 'mfaEnabled', 'mfaMethod', 'banned', 'banReason', 'bannedAt', 'forceLogoutAt', 'verified', 'isFake', 'email']))
         // "Sign out of all devices" fallback: an owner may only move their own forceLogoutAt forward to ~now.
         || (owner(uid)
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['forceLogoutAt'])
           && request.resource.data.forceLogoutAt is int
           && request.resource.data.forceLogoutAt > resource.data.get('forceLogoutAt', 0)
           && request.resource.data.forceLogoutAt <= request.time.toMillis() + 120000)
-        || request.auth.token.email == 'mr4425390@gmail.com'
+        || isAdmin()
         // Sub-admins: profile moderation with "users", Premium changes with "premium"; never other staff.
         || (staffCan('users') && resource.data.get('staffRole', '') == '' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'name', 'username', 'profileImageUrl', 'coverImageUrl', 'bio', 'forceLogoutAt']))
         || (staffCan('premium') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isPremium', 'premiumPlan', 'premiumUntil', 'premiumApprovedAt', 'premiumSource']))
+        // Friend accept: the accepter may only ADD themselves to the sender's list.
         || (
-        signedIn()
-        && exists(/databases/$(database)/documents/friend_requests/$(uid + "_" + request.auth.uid))
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['friends'])
-        && request.auth.uid in request.resource.data.friends
-      ) || (
-        signedIn()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers'])
-        && (request.auth.uid in request.resource.data.followers || request.auth.uid in resource.data.followers)
-      );
+          signedIn()
+          && exists(/databases/$(database)/documents/friend_requests/$(uid + "_" + request.auth.uid))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['friends'])
+          && request.resource.data.friends.hasAll(resource.data.get('friends', []))
+          && request.resource.data.friends.size() <= resource.data.get('friends', []).size() + 1
+          && request.auth.uid in request.resource.data.friends
+        )
+        // Follow/unfollow: only the caller's own uid may enter/leave followers.
+        || (
+          signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers', 'followerGrowth'])
+          && (
+            (request.resource.data.followers.hasAll(resource.data.get('followers', []))
+              && request.resource.data.followers.size() <= resource.data.get('followers', []).size() + 1
+              && request.auth.uid in request.resource.data.followers)
+            || (resource.data.get('followers', []).hasAll(request.resource.data.followers)
+              && request.resource.data.followers.size() >= resource.data.get('followers', []).size() - 1
+              && request.auth.uid in resource.data.get('followers', [])
+              && !(request.auth.uid in request.resource.data.followers))
+          )
+        );
 
       match /notifications/{notificationId} {
         allow read, delete: if owner(uid);
         allow create: if signedIn()
           && request.resource.data.actorId == request.auth.uid
-          && request.resource.data.ownerId == uid;
+          && request.resource.data.ownerId == uid
+          && request.resource.data.keys().hasOnly(['id', 'ownerId', 'actorId', 'actorName', 'actorImageUrl', 'type', 'targetId', 'text', 'timestamp', 'isRead'])
+          && request.resource.data.get('text', '').size() <= 500
+          && request.resource.data.get('actorName', '').size() <= 80;
       }
     }
 
-    // Notes are separate from the broadly readable profile doc so this rule can enforce friends-only access.
+    // ---- Public profile mirror: signed-in readable, no private fields --------
+    match /publicProfiles/{uid} {
+      allow read: if signedIn();
+      allow create: if isAdmin()
+        || (owner(uid) && publicKeysOnly() && request.resource.data.get('uid', '') == uid && badgeMatches(uid));
+      allow delete: if owner(uid) || isAdmin();
+      allow update: if isAdmin()
+        || (owner(uid) && publicKeysOnly() && badgeMatches(uid))
+        || (staffCan('users') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'name', 'username', 'profileImageUrl', 'coverImageUrl', 'bio', 'updatedAt']))
+        || (staffCan('premium') && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isPremium', 'premiumPlan', 'premiumUntil', 'updatedAt']))
+        // Friend accept / follow mirrors: same narrow cross-user exceptions as users.
+        || (
+          signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['friends', 'updatedAt'])
+          && exists(/databases/$(database)/documents/friend_requests/$(uid + "_" + request.auth.uid))
+          && request.resource.data.friends.hasAll(resource.data.get('friends', []))
+          && request.resource.data.friends.size() <= resource.data.get('friends', []).size() + 1
+          && request.auth.uid in request.resource.data.friends
+        )
+        || (
+          signedIn()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['followers', 'followerGrowth', 'updatedAt'])
+          && (
+            (request.resource.data.followers.hasAll(resource.data.get('followers', []))
+              && request.resource.data.followers.size() <= resource.data.get('followers', []).size() + 1
+              && request.auth.uid in request.resource.data.followers)
+            || (resource.data.get('followers', []).hasAll(request.resource.data.followers)
+              && request.resource.data.followers.size() >= resource.data.get('followers', []).size() - 1
+              && request.auth.uid in resource.data.get('followers', [])
+              && !(request.auth.uid in request.resource.data.followers))
+          )
+        );
+    }
+
+    // Contact discovery: single-doc get only, never list/query (no bulk dump).
+    match /phone_index/{phoneHash} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create, update: if signedIn() && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'updatedAt']);
+      allow delete: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+    }
+
+    // Notes are separate from the profile doc so this rule can enforce friends-only access.
     match /user_notes/{uid} {
       allow read: if owner(uid) || (signedIn()
         && request.auth.uid in get(/databases/$(database)/documents/users/$(uid)).data.get('friends', []));
@@ -77,9 +176,15 @@ service cloud.firestore {
       allow read, write: if signedIn() && request.auth.uid == uid;
     }
 
+    // Device push token: owner writes, NO client reads (Worker service account
+    // resolves it server-side for push-by-uid).
     match /fcm_tokens/{uid} {
-      allow create, update, delete: if owner(uid);
-      allow read: if owner(uid); // Worker service account bypasses client rules.
+      allow create, update: if owner(uid)
+        && request.resource.data.keys().hasOnly(['token', 'updatedAt', 'platform'])
+        && request.resource.data.token is string
+        && request.resource.data.token.size() <= 400;
+      allow read: if owner(uid);
+      allow delete: if owner(uid);
     }
 
     // Clients may acknowledge their own push/probe only. The Worker service account
@@ -104,14 +209,23 @@ service cloud.firestore {
     }
 
     match /friend_requests/{requestId} {
-      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid;
+      allow create: if signedIn()
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.receiverId is string
+        && request.resource.data.receiverId != request.auth.uid
+        && request.resource.data.get('status', 'pending') == 'pending';
       allow read, delete: if signedIn() &&
         (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
       allow update: if false;
     }
 
     match /message_requests/{requestId} {
-      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid;
+      allow create: if signedIn()
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.receiverId is string
+        && request.resource.data.receiverId != request.auth.uid
+        && request.resource.data.get('status', 'pending') == 'pending'
+        && request.resource.data.get('preview', '').size() <= 500;
       allow read, delete: if signedIn() &&
         (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
       allow update: if false;
@@ -121,32 +235,20 @@ service cloud.firestore {
     // select a profile photo before account creation. It must never contain a secret key.
     match /app_config/storage {
       allow read: if true;
-      allow write: if signedIn() && request.auth.token.email == 'mr4425390@gmail.com';
-    }
-
-    // Admin-only secrets (AI provider API keys). Never readable by regular users; the
-    // Worker / Edge Function read it with the service account.
-    // Admin audit trail: admin-only, append-only.
-    match /admin_audit/{entryId} {
-      allow read: if isAdmin();
-      allow create: if isAdmin() || (signedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('staffRole', '') == 'sub_admin' && request.resource.data.by == request.auth.uid);
-      allow update, delete: if false;
-    }
-
-    match /admin_secrets/{documentId} {
-      allow read, write: if signedIn() && request.auth.token.email == 'mr4425390@gmail.com';
-    }
-
-    // Live location shares: the sender writes, both chat members read.
-    match /live_locations/{shareId} {
-      allow read: if signedIn() && (request.auth.uid == resource.data.senderId || request.auth.uid == resource.data.recipientId);
-      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid;
-      allow update, delete: if signedIn() && resource.data.senderId == request.auth.uid;
+      allow write: if isAdmin();
     }
 
     // Sign-up / sign-in methods (phone or e-mail) must be readable on the login screen.
     match /app_config/auth_public {
       allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Auto-post config holds the admin's prompt — admin/staff only (the edge
+    // function reads it with the service account).
+    match /app_config/auto_post {
+      allow read: if isAdmin() || staffCan('settings');
+      allow write: if isAdmin();
     }
 
     match /app_config/{documentId} {
@@ -154,18 +256,43 @@ service cloud.firestore {
       allow write: if isAdmin() || (documentId == 'announcement' && staffCan('announce'));
     }
 
+    // Admin-only secrets (AI provider API keys). Never readable by regular users; the
+    // Worker / Edge Function read it with the service account.
+    match /admin_secrets/{documentId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Admin audit trail: admin-only read, append-only.
+    match /admin_audit/{entryId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() || (signedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('staffRole', '') == 'sub_admin' && request.resource.data.by == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // Live location shares: the sender writes, both chat members read.
+    // Sender/recipient can never be rewritten to expose location to a third party.
+    match /live_locations/{shareId} {
+      allow read: if signedIn() && (request.auth.uid == resource.data.senderId || request.auth.uid == resource.data.recipientId);
+      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid;
+      allow update: if signedIn() && resource.data.senderId == request.auth.uid
+        && request.resource.data.senderId == resource.data.senderId
+        && request.resource.data.recipientId == resource.data.recipientId;
+      allow delete: if signedIn() && (resource.data.senderId == request.auth.uid || resource.data.recipientId == request.auth.uid);
+    }
+
     // Admin-managed chat background gallery. Images live in storage; this collection only
     // holds public URLs and labels.
     match /chatBackgrounds/{backgroundId} {
       allow read: if signedIn();
-      allow create, update: if signedIn() && request.auth.token.email == 'mr4425390@gmail.com'
+      allow create, update: if isAdmin()
         && request.resource.data.url is string && request.resource.data.url.matches('https://.*')
         && request.resource.data.name is string && request.resource.data.name.size() <= 60;
-      allow delete: if signedIn() && request.auth.token.email == 'mr4425390@gmail.com';
+      allow delete: if isAdmin();
     }
 
     match /feature_requests/{requestId} {
-      allow create: if signedIn() && request.resource.data.requesterId == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.requesterId == request.auth.uid
+        && request.resource.data.get('status', 'pending') == 'pending';
       allow read: if signedIn() && (resource.data.requesterId == request.auth.uid || staffCan('support'));
       allow update, delete: if staffCan('support');
     }
@@ -180,62 +307,105 @@ service cloud.firestore {
       allow update, delete: if staffCan('premium');
     }
 
-    // Admin polls: everyone reads, only the admin creates/ends them. Voters may only bump the
-    // aggregate counters, and each vote document is readable by its voter and the admin.
+    // Admin polls: everyone reads, only the admin creates/ends them. Voters may only
+    // move the aggregate counters by one step, bound to their own vote document.
     match /polls/{pollId} {
       allow read: if signedIn();
-      allow create, delete: if signedIn() && request.auth.token.email == 'mr4425390@gmail.com';
+      allow create, delete: if isAdmin();
       allow update: if signedIn() && (
-        request.auth.token.email == 'mr4425390@gmail.com'
+        isAdmin()
         || (resource.data.active == true
             && resource.data.endsAt > request.time.toMillis()
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['counts', 'totalVotes']))
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['counts', 'totalVotes'])
+            && request.resource.data.totalVotes >= resource.data.get('totalVotes', 0)
+            && request.resource.data.totalVotes <= resource.data.get('totalVotes', 0) + 1)
       );
       match /votes/{voterId} {
-        allow read: if signedIn() && (request.auth.uid == voterId || request.auth.token.email == 'mr4425390@gmail.com');
+        allow read: if signedIn() && (request.auth.uid == voterId || isAdmin());
         allow create, update: if owner(voterId)
           && request.resource.data.optionIndex is int
+          && request.resource.data.optionIndex >= 0
+          && request.resource.data.optionIndex < get(/databases/$(database)/documents/polls/$(pollId)).data.options.size()
           && get(/databases/$(database)/documents/polls/$(pollId)).data.active == true
           && get(/databases/$(database)/documents/polls/$(pollId)).data.endsAt > request.time.toMillis();
-        allow delete: if signedIn() && request.auth.token.email == 'mr4425390@gmail.com';
+        allow delete: if isAdmin();
       }
     }
 
+    // Private posts are readable only by their author (and post staff). The feed
+    // query filters isPrivate == false; own private posts load separately.
     match /posts/{postId} {
-      allow read: if signedIn();
-      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid;
+      allow read: if signedIn() && (
+        resource.data.get('isPrivate', false) == false
+        || resource.data.senderId == request.auth.uid
+        || staffCan('posts')
+      );
+      allow create: if signedIn() && (request.resource.data.senderId == request.auth.uid || isAdmin());
       allow update: if signedIn() && (
-        resource.data.senderId == request.auth.uid
-        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'comments', 'reactions', 'shares'])
+        (resource.data.senderId == request.auth.uid
+          && request.resource.data.senderId == resource.data.senderId)
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes', 'comments', 'reactions', 'shares', 'viewsCount', 'viewerIds', 'mediaReactions'])
       );
       allow delete: if signedIn() && (resource.data.senderId == request.auth.uid || staffCan('posts'));
     }
 
     match /stories/{storyId} {
       allow read: if signedIn();
-      allow create: if signedIn() && request.resource.data.senderId == request.auth.uid;
+      allow create: if signedIn() && (request.resource.data.senderId == request.auth.uid || isAdmin());
       allow update: if signedIn() && (
-        resource.data.senderId == request.auth.uid
-        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['views', 'viewers', 'reactions', 'comments'])
+        (resource.data.senderId == request.auth.uid
+          && request.resource.data.senderId == resource.data.senderId)
+        || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['views', 'viewers', 'viewCounts', 'reactions', 'comments'])
       );
       allow delete: if signedIn() && (resource.data.senderId == request.auth.uid || staffCan('posts'));
     }
 
     match /groups/{groupId} {
-      allow read: if signedIn() && request.auth.uid in resource.data.members;
-      allow create: if signedIn() && request.auth.uid in request.resource.data.members;
-      allow update: if signedIn() && request.auth.uid in resource.data.members;
-      allow delete: if signedIn() && resource.data.createdBy == request.auth.uid;
+      allow read: if signedIn() && (request.auth.uid in resource.data.members || isAdmin());
+      allow create: if signedIn() && (
+        (request.resource.data.createdBy == request.auth.uid && request.auth.uid in request.resource.data.members)
+        || isAdmin()
+      );
+      // Members may update group content, but membership changes need the
+      // creator/a group admin (or leaving yourself), createdBy never changes,
+      // and the admins list only changes by the creator.
+      allow update: if signedIn() && request.auth.uid in resource.data.members
+        && request.resource.data.createdBy == resource.data.createdBy
+        && (
+          request.resource.data.members == resource.data.members
+          || resource.data.createdBy == request.auth.uid
+          || request.auth.uid in resource.data.get('admins', [])
+          || (!(request.auth.uid in request.resource.data.members)
+              && request.resource.data.members.size() == resource.data.members.size() - 1)
+        )
+        && (
+          request.resource.data.get('admins', []) == resource.data.get('admins', [])
+          || resource.data.createdBy == request.auth.uid
+        );
+      allow delete: if signedIn() && (resource.data.createdBy == request.auth.uid || isAdmin());
       match /messages/{messageId} {
         allow read: if signedIn()
           && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.members;
         allow create: if signedIn()
           && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.members
-          && request.resource.data.senderId == request.auth.uid;
+          && (request.resource.data.senderId == request.auth.uid
+              || request.resource.data.senderId == 'system');
         allow update: if signedIn()
-          && resource.data.senderId == request.auth.uid;
+          && resource.data.senderId == request.auth.uid
+          && request.resource.data.senderId == resource.data.senderId;
         allow delete: if signedIn() && resource.data.senderId == request.auth.uid;
       }
+    }
+
+    // Web QR login sessions: created/approved by the Worker (service account).
+    // The phone may only read its own approved session status; the sessionToken
+    // in the doc is why broad read must never be granted here.
+    match /web_qr_sessions/{qrId} {
+      allow get: if signedIn() && (
+        resource.data.get('uid', '') == request.auth.uid
+        || resource.data.get('scannedBy', '') == request.auth.uid
+      );
+      allow list, create, update, delete: if false;
     }
   }
 }

@@ -32,7 +32,7 @@ object NotificationAvatarCache {
         var photo = url.trim()
         if (!photo.startsWith("http") && senderId.isNotBlank()) {
             photo = runCatching {
-                Tasks.await(FirebaseFirestore.getInstance().collection("users").document(senderId).get(), 2500, TimeUnit.MILLISECONDS)
+                Tasks.await(FirebaseFirestore.getInstance().collection(com.example.data.PublicProfile.COLLECTION).document(senderId).get(), 2500, TimeUnit.MILLISECONDS)
                     .getString("profileImageUrl").orEmpty()
             }.getOrDefault("")
         }

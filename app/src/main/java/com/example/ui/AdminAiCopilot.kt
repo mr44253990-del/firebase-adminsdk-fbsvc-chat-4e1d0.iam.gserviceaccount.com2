@@ -337,8 +337,7 @@ fun AdminAiCopilotPanel(viewModel: ChatViewModel, onOpenUser: (User) -> Unit = {
                 if (action.days > 0) viewModel.grantPremiumGift(listOf(action.user.uid), action.days, finish) else viewModel.revokePremium(action.user.uid, finish)
             }
             is AdminAction.Broadcast -> scope.launch {
-                val tokens = users.map { it.fcmToken }
-                val (ok, message) = AdminPower.push(tokens, action.heading, action.body)
+                val (ok, message) = AdminPower.pushToUids(users.map { it.uid }, action.heading, action.body)
                 say(if (ok) "✅ Broadcast sent. $message" else "❌ Broadcast failed: $message")
             }
             is AdminAction.ShowUsers, is AdminAction.Report -> Unit

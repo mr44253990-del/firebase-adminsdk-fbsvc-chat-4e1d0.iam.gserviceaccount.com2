@@ -17,8 +17,8 @@ android {
     applicationId = "com.ebchat"
     minSdk = 24
     targetSdk = 36
-    versionCode = 76
-    versionName = "6.2.0"
+    versionCode = 77
+    versionName = "6.3.0"
 
     // Convo Chat is distributed as a single modern 64-bit APK. This excludes
     // armeabi-v7a/x86/x86_64 native libraries pulled in by WebRTC/Media3.
@@ -48,7 +48,10 @@ android {
       isCrunchPngs = false
       isDebuggable = false
       isJniDebuggable = false
-      isMinifyEnabled = false
+      // v6.3: R8 minify + resource shrinking. Keep rules live in
+      // proguard-rules.pro (Firebase models + WebRTC must stay unrenamed).
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("release")
     }

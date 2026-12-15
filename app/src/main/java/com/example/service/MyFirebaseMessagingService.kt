@@ -60,6 +60,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         // If a user is currently authenticated, refresh the Firestore token used by the Worker.
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid
         if (currentUid != null) {
+            FirebaseFirestore.getInstance().collection("fcm_tokens")
+                .document(currentUid)
+                .set(mapOf("token" to token, "updatedAt" to System.currentTimeMillis(), "platform" to "android"), com.google.firebase.firestore.SetOptions.merge())
             FirebaseFirestore.getInstance().collection("users")
                 .document(currentUid)
                 .update(mapOf("fcmToken" to token, "fcmTokenUpdatedAt" to System.currentTimeMillis()))
@@ -121,7 +124,10 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
                         .child(senderId).child(chatId).child(targetId)
                         .updateChildren(mapOf("delivered" to true, "deliveredAt" to System.currentTimeMillis()))
                 }
-                maybeSendAwayReply(receiverUid, senderId, chatId)
+                // Away reply is sent server-side by the Worker (it writes as the
+                // recipient with the service account). The old client path wrote
+                // a message impersonating the recipient, which hardened RTDB
+                // rules (senderId == auth.uid) correctly reject — removed in v6.3.
             }
         }
         val muted = getSharedPreferences("firechat_prefs", Context.MODE_PRIVATE).getStringSet("muted_users", emptySet())?.contains(senderId) == true
@@ -615,69 +621,6 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val top = (source.height - size) / 2f
         canvas.drawBitmap(source, -left, -top, paint)
         return output
-    }
-
-    private fun maybeSendAwayReply(receiverUid: String, senderUid: String, chatId: String) {
-        if (receiverUid.isBlank() || senderUid.isBlank() || receiverUid == senderUid) return
-        val prefs = getSharedPreferences("convo_automation", Context.MODE_PRIVATE)
-        val throttleKey = "away_reply_last_$senderUid"
-        val now = System.currentTimeMillis()
-        if (now - prefs.getLong(throttleKey, 0L) < 6 * 60 * 60 * 1000L) return
-
-        FirebaseFirestore.getInstance().collection("users").document(receiverUid).get()
-            .addOnSuccessListener { profile ->
-                val enabled = profile.getBoolean("awayReplyEnabled") == true
-                val replyText = profile.getString("awayReplyText").orEmpty().trim()
-                val activeUntil = profile.getLong("awayReplyUntil") ?: 0L
-                if (!enabled || replyText.isBlank() || (activeUntil > 0L && activeUntil <= now)) return@addOnSuccessListener
-
-                // Same deterministic id as the Worker's server-side away reply → never duplicated.
-                val messageId = "away_${receiverUid}_${senderUid}_${now / (6 * 3600 * 1000L)}"
-                val message = mapOf(
-                    "messageId" to messageId,
-                    "senderId" to receiverUid,
-                    "senderName" to (profile.getString("name") ?: "Convo user"),
-                    "senderUsername" to (profile.getString("username") ?: ""),
-                    "text" to replyText,
-                    "timestamp" to now,
-                    "edited" to false,
-                    "deliveredToRecipient" to true,
-                    "seenByRecipient" to false,
-                    "autoReply" to true
-                )
-                FirebaseDatabase.getInstance().getReference("chats").child(chatId).child("messages").child(messageId)
-                    .setValue(message)
-                    .addOnSuccessListener {
-                        CoroutineScope(Dispatchers.IO).launch {
-                            runCatching {
-                                val cached = Message(
-                                    messageId = messageId,
-                                    senderId = receiverUid,
-                                    senderName = profile.getString("name") ?: "Convo user",
-                                    senderUsername = profile.getString("username") ?: "",
-                                    text = replyText,
-                                    timestamp = now,
-                                    deliveredToRecipient = true
-                                )
-                                AppDatabase.getDatabase(this@MyFirebaseMessagingService).cacheDao()
-                                    .insertMessage(CachedMessage.fromMessage(cached, chatId))
-                            }.onFailure { error ->
-                                Log.w("FCM_SERVICE", "Away reply cache failed: ${error.message}")
-                            }
-                        }
-                        prefs.edit().putLong(throttleKey, now).apply()
-                        FirebaseDatabase.getInstance().getReference("notifications").child(senderUid)
-                            .setValue(mapOf(
-                                "senderId" to receiverUid,
-                                "senderName" to (profile.getString("name") ?: "Convo user"),
-                                "text" to replyText,
-                                "timestamp" to now,
-                                "autoReply" to true
-                            ))
-                    }
-                    .addOnFailureListener { error -> Log.w("FCM_SERVICE", "Away reply failed: ${error.message}") }
-            }
-            .addOnFailureListener { error -> Log.w("FCM_SERVICE", "Away reply profile lookup failed: ${error.message}") }
     }
 
     private fun loadBitmap(url: String): Bitmap? {

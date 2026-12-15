@@ -981,8 +981,13 @@ class MainActivity : FragmentActivity() {
                                 viewModel.selectRecipient(cachedPeer)
                                 navController.navigate("chat") { launchSingleTop = true }
                             } else {
-                                FirebaseFirestore.getInstance().collection("users").document(peerUid).get()
-                                    .addOnSuccessListener { doc -> doc.toObject(User::class.java)?.let { viewModel.selectRecipient(it); navController.navigate("chat") { launchSingleTop = true } } }
+                                FirebaseFirestore.getInstance().collection(com.example.data.PublicProfile.COLLECTION).document(peerUid).get()
+                                    .addOnSuccessListener { doc ->
+                                        val peer = doc.toObject(User::class.java)
+                                        if (peer != null && doc.exists()) { viewModel.selectRecipient(peer); navController.navigate("chat") { launchSingleTop = true } }
+                                        else FirebaseFirestore.getInstance().collection("users").document(peerUid).get()
+                                            .addOnSuccessListener { legacy -> legacy.toObject(User::class.java)?.let { viewModel.selectRecipient(it); navController.navigate("chat") { launchSingleTop = true } } }
+                                    }
                             }
                         },
                         onStartCall = { peerUid, video ->
@@ -992,8 +997,13 @@ class MainActivity : FragmentActivity() {
                                 else viewModel.startAudioCall(peer) { navController.navigate("call") { launchSingleTop = true } }
                             }
                             knownUsers.firstOrNull { it.uid == peerUid }?.let(beginCall)
-                                ?: FirebaseFirestore.getInstance().collection("users").document(peerUid).get()
-                                    .addOnSuccessListener { doc -> doc.toObject(User::class.java)?.let(beginCall) }
+                                ?: FirebaseFirestore.getInstance().collection(com.example.data.PublicProfile.COLLECTION).document(peerUid).get()
+                                    .addOnSuccessListener { doc ->
+                                        val peer = doc.toObject(User::class.java)
+                                        if (peer != null && doc.exists()) beginCall(peer)
+                                        else FirebaseFirestore.getInstance().collection("users").document(peerUid).get()
+                                            .addOnSuccessListener { legacy -> legacy.toObject(User::class.java)?.let(beginCall) }
+                                    }
                         }
                     )
                     if (splashFinished) com.example.ui.CrashReportDialog()

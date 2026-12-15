@@ -56,20 +56,18 @@ class NotificationReplyReceiver : BroadcastReceiver() {
             val firestore=FirebaseFirestore.getInstance()
             firestore.collection("users").document(authUser.uid).get().addOnCompleteListener { meTask ->
                 val me=meTask.result; val finalName=me?.getString("name") ?: immediateName
-                firestore.collection("users").document(recipientUid).get().addOnCompleteListener { recipientTask ->
-                    val recipient=recipientTask.result
-                    sendPush(authUser.uid,finalName,me?.getString("profileImageUrl").orEmpty(),recipient?.getString("fcmToken").orEmpty(),recipientUid,messageId,reply){pending.finish()}
-                }
+                // v6.3: recipient token is private — Worker resolves it from recipientUid.
+                sendPush(authUser.uid,finalName,me?.getString("profileImageUrl").orEmpty(),"",recipientUid,messageId,reply){pending.finish()}
             }
         }
     }
 
     private fun sendPush(senderId: String, senderName: String, image: String, token: String, recipientUid: String, messageId: String, text: String, done: () -> Unit) {
-        if (token.isBlank()) return done()
+        if (recipientUid.isBlank()) return done()
         FirebaseAuth.getInstance().currentUser?.getIdToken(false)?.addOnSuccessListener { result ->
             val idToken = result.token ?: return@addOnSuccessListener done()
             val payload = JSONObject().apply {
-                put("token", token); put("title", "Convo Chat • $senderName"); put("body", text)
+                put("token", token); put("recipientUid", recipientUid); put("title", "Convo Chat • $senderName"); put("body", text)
                 put("senderId", senderId); put("senderName", senderName); put("senderProfileUrl", image)
                 put("notificationType", "message"); put("targetId", messageId)
             }

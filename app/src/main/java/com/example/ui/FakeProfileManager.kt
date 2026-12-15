@@ -64,6 +64,21 @@ object FakeProfileManager {
                 "verified" to false
             )
             db.collection("users").document(uid).set(data).await()
+            // Public mirror so fake profiles show in the normal directory too
+            // (isFake/email stay private in the canonical doc).
+            runCatching {
+                db.collection(com.example.data.PublicProfile.COLLECTION).document(uid).set(mapOf(
+                    "uid" to uid, "name" to spec.name, "username" to uid,
+                    "bio" to "Hello from ${spec.name} — Convo Chat family!",
+                    "profileImageUrl" to spec.avatarUrl,
+                    "createdAt" to System.currentTimeMillis(),
+                    "role" to "user", "isPremium" to spec.premium,
+                    "friends" to emptyList<String>(), "followers" to emptyList<String>(),
+                    "following" to emptyList<String>(), "followerGrowth" to 0L,
+                    "publicProfileVersion" to com.example.data.PublicProfile.VERSION,
+                    "updatedAt" to System.currentTimeMillis()
+                )).await()
+            }
             ids.add(uid)
         }
         return ids

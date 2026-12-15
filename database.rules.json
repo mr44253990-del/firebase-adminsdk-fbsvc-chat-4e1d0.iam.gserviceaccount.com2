@@ -5,10 +5,10 @@
     "config": {
       ".read": "auth != null",
       "app_settings": {
-        ".write": "auth != null && auth.token.email === 'mr4425390@gmail.com'"
+        ".write": "auth != null && auth.token.email === 'mr4425390@gmail.com' && auth.token.email_verified === true"
       },
       "flagship": {
-        ".write": "auth != null && auth.token.email === 'mr4425390@gmail.com'"
+        ".write": "auth != null && auth.token.email === 'mr4425390@gmail.com' && auth.token.email_verified === true"
       }
     },
     "profileViews": {
@@ -23,7 +23,8 @@
     "status": {
       ".read": "auth != null",
       "$uid": {
-        ".write": "auth != null && auth.uid === $uid"
+        ".write": "auth != null && auth.uid === $uid",
+        ".validate": "!newData.exists() || (newData.hasChildren(['isOnline','lastActive']) && newData.child('isOnline').isBoolean() && newData.child('lastActive').isNumber() && (!newData.child('onlineUntil').exists() || (newData.child('onlineUntil').isNumber() && newData.child('onlineUntil').val() <= now + 900000)) && (!newData.child('offlineSince').exists() || newData.child('offlineSince').isNumber()))"
       }
     },
     "typing": {
@@ -54,7 +55,7 @@
       "$recipientUid": {
         ".read": "auth != null && auth.uid === $recipientUid",
         "$senderUid": {
-          ".write": "auth != null && (auth.uid === $recipientUid || auth.uid === $senderUid)",
+          ".write": "auth != null && ((auth.uid === $recipientUid && newData.val() === 0) || (auth.uid === $senderUid && newData.isNumber() && newData.val() >= 1 && newData.val() <= (data.exists() ? data.val() : 0) + 1))",
           ".validate": "newData.isNumber() && newData.val() >= 0"
         }
       }
@@ -63,7 +64,7 @@
       "$uid": {
         ".read": "auth != null && auth.uid === $uid",
         ".write": "auth != null && (auth.uid === $uid || newData.child('senderId').val() === auth.uid)",
-        ".validate": "newData.hasChildren(['senderId', 'timestamp']) && newData.child('senderId').isString() && newData.child('timestamp').isNumber()"
+        ".validate": "newData.hasChildren(['senderId','timestamp']) && newData.child('senderId').isString() && newData.child('timestamp').isNumber() && (!newData.child('senderName').exists() || (newData.child('senderName').isString() && newData.child('senderName').val().length <= 80)) && (!newData.child('text').exists() || (newData.child('text').isString() && newData.child('text').val().length <= 500))"
       }
     },
     "delivery_receipts": {
@@ -95,26 +96,33 @@
         },
         "quickReaction": {
           ".validate": "newData.isString() && newData.val().length <= 32"
+        },
+        "reactions": {
+          "$messageId": {
+            "$uid": {
+              ".write": "auth != null && auth.uid === $uid && $chatId.contains(auth.uid)"
+            }
+          }
         }
       }
     },
     "chats": {
       "$chatId": {
-        ".read": "auth != null && ($chatId.contains(auth.uid) || data.child('members').child(auth.uid).val() === true)",
-        ".write": "auth != null && ($chatId.contains(auth.uid) || data.child('members').child(auth.uid).val() === true || newData.child('members').child(auth.uid).val() === true)",
+        ".read": "auth != null && $chatId.contains(auth.uid)",
         "members": {
+          ".write": "auth != null && $chatId.contains(auth.uid)",
           "$uid": {
-            ".validate": "$uid === auth.uid || $chatId.contains($uid)"
+            ".validate": "($uid === auth.uid || $chatId.contains($uid)) && newData.isBoolean()"
           }
         },
         "messages": {
-          ".read": "auth != null && ($chatId.contains(auth.uid) || data.parent().child('members').child(auth.uid).val() === true)",
-          ".write": "auth != null && ($chatId.contains(auth.uid) || data.parent().child('members').child(auth.uid).val() === true)",
+          ".read": "auth != null && $chatId.contains(auth.uid)",
           ".indexOn": [
             "timestamp"
           ],
           "$messageId": {
-            ".validate": "newData.hasChildren(['messageId', 'senderId', 'timestamp']) && newData.child('messageId').val() === $messageId && newData.child('senderId').isString() && newData.child('timestamp').isNumber()"
+            ".write": "auth != null && $chatId.contains(auth.uid) && ((!data.exists() && newData.exists() && newData.child('senderId').val() === auth.uid) || (data.exists() && data.child('senderId').val() === auth.uid     && (!newData.exists() || newData.child('senderId').val() === auth.uid)) || (data.exists() && newData.exists() && data.child('senderId').val() !== auth.uid     && newData.child('senderId').val() === data.child('senderId').val()     && newData.child('text').val() === data.child('text').val()     && newData.child('timestamp').val() === data.child('timestamp').val()))",
+            ".validate": "!newData.exists() || (newData.hasChildren(['messageId','senderId','timestamp']) && newData.child('messageId').val() === $messageId && newData.child('senderId').isString() && newData.child('timestamp').isNumber() && (!newData.child('text').exists() || (newData.child('text').isString() && newData.child('text').val().length <= 20000)))"
           }
         }
       }
@@ -127,7 +135,8 @@
           "status",
           "createdAt",
           "expiresAt"
-        ]
+        ],
+        ".validate": "!data.exists() || (newData.child('callerId').val() === data.child('callerId').val() && newData.child('calleeId').val() === data.child('calleeId').val())"
       }
     },
     "groupCalls": {
@@ -172,14 +181,26 @@
         "signals": {
           "$targetUid": {
             ".write": "auth != null && (data.parent().parent().parent().child('memberIds').child(auth.uid).val() === true || data.parent().parent().parent().child('hostId').val() === auth.uid)",
-            ".validate": "$targetUid === auth.uid || data.parent().parent().parent().child('memberIds').child(auth.uid).val() === true"
+            ".validate": "$targetUid === auth.uid || data.parent().parent().parent().child('memberIds').child(auth.uid).val() === true",
+            "$pushId": {
+              ".validate": "!newData.exists() || !newData.hasChild('from') || newData.child('from').val() === auth.uid"
+            }
           }
         },
         "memberIds": {
           "$uid": {
             ".write": "auth != null && (data.parent().parent().child('memberIds').child(auth.uid).val() === true || data.parent().parent().child('hostId').val() === auth.uid)",
-            ".validate": "newData.isBoolean()"
+            ".validate": "newData.isBoolean() && (newData.val() === true || $uid === auth.uid || data.parent().parent().child('hostId').val() === auth.uid)"
           }
+        }
+      }
+    },
+    "groupVoiceRecording": {
+      "$groupId": {
+        ".read": "auth != null",
+        "$uid": {
+          ".write": "auth != null && auth.uid === $uid",
+          ".validate": "newData.isBoolean() || !newData.exists()"
         }
       }
     }

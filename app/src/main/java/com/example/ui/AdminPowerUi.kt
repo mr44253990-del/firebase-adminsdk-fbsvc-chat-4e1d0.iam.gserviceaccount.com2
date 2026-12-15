@@ -35,6 +35,7 @@ object AdminPower {
 
     suspend fun setVerified(uid: String, on: Boolean) {
         users.document(uid).update(mapOf("role" to if (on) "moderator" else "user")).awaitTask()
+        com.example.data.PublicProfile.syncFields(uid, mapOf("role" to if (on) "moderator" else "user"))
         AdminAudit.log(if (on) "user_verify" else "user_unverify", uid)
     }
 
@@ -47,11 +48,13 @@ object AdminPower {
             else -> mapOf("isPremium" to true, "premiumPlan" to "monthly", "premiumUntil" to now + 30L * 86_400_000L, "premiumApprovedAt" to now, "premiumSource" to "admin_gift")
         }
         users.document(uid).update(fields).awaitTask()
+        com.example.data.PublicProfile.syncFields(uid, fields)
         AdminAudit.log("user_premium_$plan", uid)
     }
 
     suspend fun updateProfile(uid: String, fields: Map<String, Any>) {
         users.document(uid).update(fields).awaitTask()
+        com.example.data.PublicProfile.syncFields(uid, fields)
         AdminAudit.log("user_profile_edit", "$uid ${fields.keys.joinToString()}")
     }
 
@@ -70,6 +73,24 @@ object AdminPower {
         val ok = code in 200..299 && json.optBoolean("success", true) && !json.has("error")
         ok to (if (ok) json.toString().take(160) else json.optString("error").ifBlank { "HTTP $code" } + if (code == 404 && !json.optBoolean("outdatedWorker")) " — redeploy the Worker (v4.3.3)" else "")
     }.getOrElse { false to (it.localizedMessage ?: "Request failed") }
+
+    /** v6.3: broadcast by uid — the Worker resolves device tokens server-side. */
+    suspend fun pushToUids(uids: List<String>, title: String, body: String): Pair<Boolean, String> {
+        val clean = uids.filter { it.isNotBlank() }.distinct()
+        if (clean.isEmpty()) return false to "No target users"
+        var accepted = 0
+        var lastError = ""
+        clean.chunked(500).forEach { chunk ->
+            val (ok, msg) = runCatching {
+                val (code, json) = convoWorkerPost("push", "/admin/push", JSONObject().put("uids", JSONArray(chunk)).put("title", title).put("body", body))
+                accepted += json.optInt("acceptedByFcm")
+                (code in 200..299) to json.optString("error")
+            }.getOrElse { false to (it.localizedMessage ?: "failed") }
+            if (!ok) lastError = msg
+        }
+        AdminAudit.log("admin_push", "targets=${clean.size} accepted=$accepted title=${title.take(60)}")
+        return (accepted > 0) to (if (accepted > 0) "FCM accepted $accepted of ${clean.size} devices" else lastError.ifBlank { "No device accepted the push — update the Worker first (Admin → Server health)" })
+    }
 
     suspend fun push(tokens: List<String>, title: String, body: String): Pair<Boolean, String> {
         val clean = tokens.filter { it.length > 20 }.distinct()
@@ -197,7 +218,7 @@ fun AdminUserPowerActions(person: User, onDone: () -> Unit = {}, permissions: Se
                     OutlinedTextField(body, { body = it.take(400) }, label = { Text("Message") }, minLines = 3)
                 }
             },
-            confirmButton = { Button(onClick = { pushOpen = false; run("push") { AdminPower.push(listOf(person.fcmToken), title, body).second } }, enabled = body.isNotBlank() && person.fcmToken.isNotBlank()) { Text("Send") } },
+            confirmButton = { Button(onClick = { pushOpen = false; run("push") { AdminPower.pushToUids(listOf(person.uid), title, body).second } }, enabled = body.isNotBlank()) { Text("Send") } },
             dismissButton = { TextButton(onClick = { pushOpen = false }) { Text("Cancel") } }
         )
     }
@@ -253,10 +274,10 @@ fun AdminPowerToolsPanel(viewModel: ChatViewModel) {
                     "free" -> !isPrem
                     else -> true
                 }
-            }.map { it.fcmToken }
+            }.map { it.uid }
             sending = true
             scope.launch {
-                val (_, msg) = AdminPower.push(targets, title, body)
+                val (_, msg) = AdminPower.pushToUids(targets, title, body)
                 result = msg; sending = false
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
