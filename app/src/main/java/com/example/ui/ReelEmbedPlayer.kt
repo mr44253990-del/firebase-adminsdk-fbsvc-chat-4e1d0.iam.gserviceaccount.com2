@@ -629,7 +629,7 @@ fun ReelEmbedWebView(
                         webChromeClient = object : WebChromeClient() {
                             override fun onCreateWindow(
                                 view: WebView, isDialog: Boolean, isUserGesture: Boolean,
-                                resultMsg: android.os.Message?
+                                resultMsg: android.os.Message
                             ): Boolean {
                                 // Provider logo/title/"watch on" links open
                                 // the real app/site where like/comment live.

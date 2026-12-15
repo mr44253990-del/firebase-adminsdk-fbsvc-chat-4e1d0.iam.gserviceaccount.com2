@@ -6683,7 +6683,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val comments = (doc.get("comments") as? List<*>)?.mapNotNull { item ->
                 (item as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }?.toMutableMap()
             }?.toMutableList() ?: mutableListOf()
-            comments.add(hashMapOf<String, Any>(
+            comments.add(hashMapOf<String, Any?>(
                 "commentId" to comment.commentId, "senderId" to comment.senderId,
                 "senderName" to comment.senderName, "text" to comment.text,
                 "timestamp" to comment.timestamp, "reactions" to emptyMap<String, String>(),
