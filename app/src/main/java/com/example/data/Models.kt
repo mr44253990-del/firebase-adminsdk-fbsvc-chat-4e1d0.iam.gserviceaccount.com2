@@ -355,10 +355,14 @@ object ReelLinks {
         if (videoId.isBlank() || !videoId.matches(Regex("[A-Za-z0-9_-]{1,30}"))) return ""
         val mute = if (muted) 1 else 0
         return when (provider.lowercase()) {
+            // origin must match the base URL the iframe wrapper is loaded with
+            // (ReelEmbedPlayer.EMBED_ORIGIN); without a Referer/origin YouTube
+            // blocks playback with Error 153 "player configuration error".
             "youtube" -> "https://www.youtube-nocookie.com/embed/$videoId" +
-                "?autoplay=1&mute=$mute&playsinline=1&rel=0&enablejsapi=1"
+                "?autoplay=1&mute=$mute&playsinline=1&rel=0&enablejsapi=1&loop=1&playlist=$videoId" +
+                "&origin=https%3A%2F%2Fconvo-chat-companion.mr4425390.workers.dev"
             "tiktok" -> "https://www.tiktok.com/player/v1/$videoId" +
-                "?autoplay=1&muted=$mute&controls=1&progress_bar=0&play_button=0" +
+                "?embed_from=oembed&autoplay=1&muted=$mute&controls=1&progress_bar=0&play_button=0" +
                 "&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0"
             "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1"
             "dailymotion" -> "https://www.dailymotion.com/embed/video/$videoId?autoplay=1&mute=$mute&playsinline=1"

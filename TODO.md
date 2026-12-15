@@ -4,6 +4,38 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AE. Version 6.5.2 — embed playback fix, sound auto-on, preload (2026-12-15)
+
+Phone report (Infinix X6836): TikTok imported reel = black screen (name/
+hashtags/rail fine), YouTube = "configuration" error, Sound-on tap needed.
+
+- **Root cause:** the embed URL was loaded as the WebView's top-level page,
+  which sends no HTTP Referer. Since Jul 2025 YouTube blocks such embeds
+  with Error 153 "Video player configuration error" (matches Rakib's
+  report); TikTok's player stayed black. Also missing: WebChromeClient,
+  third-party cookies. oEmbed endpoints themselves verified live by curl.
+- **Fix (`ui/ReelEmbedPlayer.kt`, new):** embed runs in an iframe inside a
+  wrapper page loaded with base URL https://convo-chat-companion.
+  mr4425390.workers.dev/ (real Referer; same value as YouTube `origin`
+  param), referrerpolicy strict-origin-when-cross-origin, iframe allow=
+  autoplay/encrypted-media/..., WebChromeClient, third-party cookies,
+  mixed-content compatibility, hardware layer, Chrome-mobile UA (no "; wv").
+  TikTok URL gains embed_from=oembed (as its own oEmbed HTML uses);
+  YouTube gains loop/playlist. Only ReelLinks-allowlisted URLs are framed.
+- **Never black:** thumbnail + spinner while loading; main-frame error or
+  15 s timeout -> thumbnail card with Retry + Open original.
+- **Sound auto-on:** native + embed reels start with sound ON by default
+  (mediaPlaybackRequiresUserGesture=false, muted=0); mute chip/centre tap
+  toggles and the choice is remembered (convo_reels prefs). Preloaded
+  neighbour starts muted, unmutes in place via provider postMessage
+  (YouTube IFrame command / TikTok player command) without reloading.
+- **Preload:** native reels prefetch next 3 files x 3 MB unmetered; on
+  mobile data the next 1 x 1.5 MB (was: nothing on metered). Embed reels
+  pre-warm the next page's WebView muted behind its thumbnail (max one
+  neighbour, HOT 40 memory guard); swipe keeps the buffer.
+- 📱 Needs phone retest: TikTok + YouTube embed actually playing with
+  sound, swipe preload smoothness, error card on bad net.
+
 ## AD. Version 6.5.1 — hotfix: call crash, public posts, clean drawer (2026-12-15)
 
 Phone-tested on Infinix X6836 (Android 13); three reports fixed. Worker API 58.

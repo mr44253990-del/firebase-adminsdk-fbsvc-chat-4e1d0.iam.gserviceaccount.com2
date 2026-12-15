@@ -77,20 +77,24 @@ object VideoPlayerManager {
     }
 
     fun preload(context: Context, urls: List<String>) {
-        // Speculative downloads only on unmetered links; the visible reel still
-        // streams normally on mobile data, we just do not pre-fetch the next ones.
+        // Preload the next reels so a weak network still plays smoothly.
+        // Unmetered: up to 3 reels x 3 MB. Metered (mobile data): only the
+        // very next reel, first 1.5 MB — enough to start instantly without
+        // eating the user's data bundle.
         val metered = runCatching {
             (context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
                 .isActiveNetworkMetered
         }.getOrDefault(false)
-        if (metered) return
         ensure(context)
-        urls.filter { it.startsWith("http") }.distinct().forEach { url ->
+        val wanted = urls.filter { it.startsWith("http") }.distinct()
+            .let { if (metered) it.take(1) else it.take(3) }
+        val bytes = if (metered) PRELOAD_BYTES / 2 else PRELOAD_BYTES
+        wanted.forEach { url ->
             if (!preloading.add(url)) return@forEach
             executor.execute {
                 try {
                     val dataSource = cacheFactory?.createDataSource() ?: return@execute
-                    val spec = DataSpec.Builder().setUri(url).setPosition(0).setLength(PRELOAD_BYTES).build()
+                    val spec = DataSpec.Builder().setUri(url).setPosition(0).setLength(bytes).build()
                     CacheWriter(dataSource, spec, null, null).cache()
                 } catch (_: Exception) {
                 } finally {

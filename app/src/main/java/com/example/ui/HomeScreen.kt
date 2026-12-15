@@ -3969,8 +3969,9 @@ fun ReelsFeedScreen(
     val pager = rememberPagerState(initialPage = startPage, pageCount = { Int.MAX_VALUE })
     LaunchedEffect(reels, pager) {
         snapshotFlow { pager.currentPage }.collect { page ->
-            // Embed reels have no file to preload; only native videos, next two pages.
-            VideoPlayerManager.preload(context, (1..2).map { offset -> reels[(page + offset) % reels.size].videoUrl }.filter { it.isNotBlank() })
+            // Native videos: prefetch the next three files into the cache.
+            // Embed reels pre-warm their WebView on the next page instead.
+            VideoPlayerManager.preload(context, (1..3).map { offset -> reels[(page + offset) % reels.size].videoUrl }.filter { it.isNotBlank() })
         }
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -3978,7 +3979,8 @@ fun ReelsFeedScreen(
             val source = reels[page % reels.size]
             ImmersiveVideoPage(
                 post = source, owner = users.find { it.uid == source.senderId },
-                isActive = pager.currentPage == page, viewModel = viewModel, pageKey = page,
+                isActive = pager.currentPage == page, isNext = page == pager.currentPage + 1,
+                viewModel = viewModel, pageKey = page,
                 onProfileSelected = { user -> VideoPlayerManager.pause(); onProfileSelected(user) },
                 onNotInterested = { hiddenReelIds = hiddenReelIds + source.id }
             )
@@ -4026,6 +4028,7 @@ fun VerticalVideoFeedDialog(
                     post = videos[page],
                     owner = users.find { it.uid == videos[page].senderId },
                     isActive = pagerState.currentPage == page,
+                    isNext = page == pagerState.currentPage + 1,
                     viewModel = viewModel,
                     onProfileSelected = onProfileSelected
                 )
@@ -4055,13 +4058,23 @@ private fun ImmersiveVideoPage(
     viewModel: ChatViewModel,
     onProfileSelected: (User) -> Unit,
     pageKey: Int = 0,
+    isNext: Boolean = false,
     onNotInterested: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     val isEmbed = post.videoUrl.isBlank() && post.isEmbedReel
-    // Embeds autoplay muted (browser policy); tap toggles sound.
-    var embedMuted by remember(post.id) { mutableStateOf(true) }
+    // Sound is ON by default (Rakib's request) for native and embed reels;
+    // the mute choice is remembered across reels and app restarts.
+    val soundPrefs = remember(context) {
+        context.getSharedPreferences("convo_reels", android.content.Context.MODE_PRIVATE)
+    }
+    var soundOn by remember { mutableStateOf(soundPrefs.getBoolean("reel_sound_on", true)) }
+    fun setSoundOn(on: Boolean) {
+        soundOn = on
+        soundPrefs.edit().putBoolean("reel_sound_on", on).apply()
+    }
+    val embedMuted = !soundOn
     var showOverflow by remember(post.id) { mutableStateOf(false) }
     val savedPostIds by viewModel.savedPostIds.collectAsState()
     val isSaved = post.id in savedPostIds
@@ -4090,12 +4103,19 @@ private fun ImmersiveVideoPage(
             post.videoUrl.isNotBlank() -> SharedCachedVideo(
                 ownerId = "reel_${post.id}_$pageKey", videoUrl = post.videoUrl,
                 thumbnailUrl = post.thumbnailUrl.ifBlank { post.imageUrl }, active = isActive,
-                playWhenReady = isActive && !isPaused, sound = true, modifier = Modifier.fillMaxSize()
+                playWhenReady = isActive && !isPaused, sound = soundOn, modifier = Modifier.fillMaxSize()
             )
-            isEmbed && isActive -> ReelEmbedWebView(
-                // Only the active page ever loads a WebView; neighbours stay on the
-                // thumbnail placeholder and the WebView is destroyed on leave.
+            isEmbed && (isActive || isNext) -> ReelEmbedWebView(
+                // Active page plays with sound; the next page pre-warms muted
+                // behind its thumbnail so swiping to it is instant.
                 embedUrl = post.embedPlaybackUrl(muted = embedMuted),
+                provider = post.provider,
+                sourceUrl = post.sourceUrl,
+                thumbnailUrl = post.thumbnailUrl.ifBlank { post.imageUrl },
+                title = post.title,
+                active = isActive,
+                preload = isNext,
+                muted = embedMuted,
                 modifier = Modifier.fillMaxSize()
             )
             else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -4144,9 +4164,9 @@ private fun ImmersiveVideoPage(
             ) { Icon(Icons.Default.PlayArrow, "Resume video", tint = Color.White, modifier = Modifier.size(38.dp)) }
         }
         if (isEmbed && isActive) {
-            // Muted-autoplay affordance: tap anywhere centre / this chip for sound.
+            // Sound starts ON; this chip (or centre tap) mutes/unmutes.
             Surface(
-                onClick = { embedMuted = !embedMuted },
+                onClick = { setSoundOn(!soundOn) },
                 shape = CircleShape, color = Color.Black.copy(alpha = .45f),
                 modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 10.dp)
             ) {
@@ -4159,13 +4179,13 @@ private fun ImmersiveVideoPage(
                         if (embedMuted) "Unmute" else "Mute", tint = Color.White, modifier = Modifier.size(17.dp)
                     )
                     Spacer(Modifier.width(6.dp))
-                    Text(if (embedMuted) "Tap for sound • শব্দের জন্য ট্যাপ" else "Sound on", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(if (embedMuted) "Muted • শব্দ বন্ধ" else "Sound on", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
         Box(
             Modifier.fillMaxWidth().height(52.dp).align(Alignment.Center).clickable {
-                if (isEmbed) embedMuted = !embedMuted else isPaused = !isPaused
+                if (isEmbed) setSoundOn(!soundOn) else isPaused = !isPaused
             }
         )
 
@@ -4378,65 +4398,6 @@ private fun ImmersiveVideoPage(
             }
         }
     }
-}
-
-/**
- * Embed player for imported reels (v6.5). Loads ONLY an allowlisted provider embed
- * URL (built by ReelLinks from provider+id — never stored HTML), only while its page
- * is active, and destroys the WebView on leave so playback/audio cannot leak into
- * neighbouring pages. Navigation outside the provider hosts is blocked.
- */
-@Composable
-private fun ReelEmbedWebView(embedUrl: String, modifier: Modifier = Modifier) {
-    val webViewRef = remember { mutableStateOf<WebView?>(null) }
-    DisposableEffect(Unit) {
-        onDispose {
-            webViewRef.value?.apply {
-                stopLoading()
-                loadUrl("about:blank")
-                onPause()
-                removeAllViews()
-                destroy()
-            }
-            webViewRef.value = null
-        }
-    }
-    AndroidView(
-        modifier = modifier.background(Color.Black),
-        factory = { context ->
-            WebView(context).apply {
-                webViewRef.value = this
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.setSupportZoom(false)
-                settings.builtInZoomControls = false
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView,
-                        request: android.webkit.WebResourceRequest
-                    ): Boolean {
-                        // Main-frame navigation may only stay on provider hosts.
-                        if (!request.isForMainFrame) return false
-                        return !ReelLinks.isAllowedEmbedHost(request.url.host)
-                    }
-                }
-                setBackgroundColor(android.graphics.Color.BLACK)
-                tag = embedUrl
-                loadUrl(embedUrl)
-            }
-        },
-        update = { webView ->
-            webViewRef.value = webView
-            if (webView.tag != embedUrl) {
-                // Mute toggle reloads the player with the new muted flag.
-                webView.tag = embedUrl
-                webView.loadUrl(embedUrl)
-            }
-        }
-    )
 }
 
 /** Submit a YouTube/TikTok/Vimeo/Dailymotion link to Reels for admin approval. */

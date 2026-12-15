@@ -1,3 +1,4 @@
+• FIXED 6.5.2 — TikTok/YouTube imported reels now actually play (they were black / "configuration error"): the player now identifies the app properly to YouTube/TikTok. Sound starts ON by itself, the next videos preload so weak net still plays smoothly, and a failed video shows Retry / Open original instead of a black screen.
 • FIXED 6.5.1 — Video call no longer crashes when you tap your preview to swap big/small.
 • FIXED — Your posts are public again: a field-name bug hid every new post from the feed, and "Only me" posts are now truly private. Old posts reappear by themselves when you open the app.
 • Profile drawer is clean again — extra options moved into Profile & settings (AI Studio under Smart tools; Sign out and version under More).
