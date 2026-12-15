@@ -71,11 +71,19 @@ fun NovaNavIcon(icon: ImageVector, description: String, selected: Boolean) {
 fun NovaCreateButton() {
     val reduceMotion = rememberReduceMotion()
     val scheme = MaterialTheme.colorScheme
-    val motion = rememberInfiniteTransition(label = "create_btn")
-    val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "spin")
-    val breatheAnim by motion.animateFloat(.96f, 1.05f, infiniteRepeatable(tween(1500, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breathe")
-    val spin = if (reduceMotion) 0f else spinAnim
-    val breathe = if (reduceMotion) 1f else breatheAnim
+    // Reduce motion: static button, no infinite transition instantiated at all.
+    val spin: Float
+    val breathe: Float
+    if (reduceMotion) {
+        spin = 0f
+        breathe = 1f
+    } else {
+        val motion = rememberInfiniteTransition(label = "create_btn")
+        val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "spin")
+        val breatheAnim by motion.animateFloat(.96f, 1.05f, infiniteRepeatable(tween(1500, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breathe")
+        spin = spinAnim
+        breathe = breatheAnim
+    }
     Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
         Box(
             Modifier.size(56.dp).graphicsLayer { rotationZ = spin }.clip(CircleShape)
@@ -113,8 +121,14 @@ fun Modifier.novaTabEntrance(tab: Int): Modifier = composed {
 /** Thin moving light line along the top edge of a bar. */
 fun Modifier.novaGlowEdge(): Modifier = composed {
     val reduceMotion = rememberReduceMotion()
-    val shiftAnim by rememberInfiniteTransition(label = "edge").animateFloat(0f, 1f, infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "edge_shift")
-    val shift = if (reduceMotion) .5f else shiftAnim
+    // Reduce motion: static edge light, no infinite transition instantiated.
+    val shift: Float
+    if (reduceMotion) {
+        shift = .5f
+    } else {
+        val shiftAnim by rememberInfiniteTransition(label = "edge").animateFloat(0f, 1f, infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "edge_shift")
+        shift = shiftAnim
+    }
     val a = MaterialTheme.colorScheme.primary
     val b = MaterialTheme.colorScheme.tertiary
     drawBehind {
@@ -136,11 +150,19 @@ fun Modifier.novaGlowEdge(): Modifier = composed {
 @Composable
 fun NovaBrandTitle(logo: @Composable () -> Unit, role: String, online: Boolean, firstName: String) {
     val reduceMotion = rememberReduceMotion()
-    val motion = rememberInfiniteTransition(label = "brand")
-    val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(if (role == "user") 14000 else 6000, easing = LinearEasing)), label = "brand_spin")
-    val sheenAnim by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(3200, easing = LinearEasing)), label = "brand_sheen")
-    val spin = if (reduceMotion) 0f else spinAnim
-    val sheen = if (reduceMotion) .35f else sheenAnim
+    // Reduce motion: static ring/sheen, no infinite transition instantiated.
+    val spin: Float
+    val sheen: Float
+    if (reduceMotion) {
+        spin = 0f
+        sheen = .35f
+    } else {
+        val motion = rememberInfiniteTransition(label = "brand")
+        val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(if (role == "user") 14000 else 6000, easing = LinearEasing)), label = "brand_spin")
+        val sheenAnim by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(3200, easing = LinearEasing)), label = "brand_sheen")
+        spin = spinAnim
+        sheen = sheenAnim
+    }
     val ring = when (role) {
         "admin" -> listOf(Color(0xFF19E3C2), Color(0xFF6C5CE7), Color(0xFF36D8E6), Color(0xFF19E3C2))
         "staff" -> listOf(Color(0xFF3AA0FF), Color(0xFF6C5CE7), Color(0xFF3AA0FF))

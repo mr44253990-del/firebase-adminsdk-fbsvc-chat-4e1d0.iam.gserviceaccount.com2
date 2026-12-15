@@ -12,10 +12,10 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 62;
+const WORKER_API_VERSION = 63;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
-const WORKER_RELEASE = "6.9.0";
+const WORKER_RELEASE = "7.1.0";
 
 // Optional extra data forwarded to the device (rich image notifications, group calls, …).
 const PUSH_EXTRA_KEYS = ["imageUrl", "roomId", "groupId", "groupName", "memberIds", "videoCall", "probeId", "chatId", "previewKind", "recipientUid"];
@@ -977,17 +977,46 @@ export default {
     if (request.method === "GET" && path.startsWith("/media/f/")) {
       let key = path.slice("/media/f/".length);
       try { key = decodeURIComponent(key); } catch (error) { return new Response("Not found", { status: 404 }); }
-      const allowedPrefixes = ["posts/", "reels/", "thumbnails/", "updates/", "avatars/", "web_site/"];
+      const allowedPrefixes = ["posts/", "reels/", "thumbnails/", "updates/", "avatars/", "web_site/", "agent-voice/"];
       if (!key || key.includes("..") || !allowedPrefixes.some(prefix => key.startsWith(prefix))) {
         return new Response("Not found", { status: 404 });
       }
       if (!env.MEDIA_BUCKET || typeof env.MEDIA_BUCKET.get !== "function") return new Response("Media storage is not configured", { status: 503 });
-      const object = await env.MEDIA_BUCKET.get(key);
+      // Range support (v7.1): MediaPlayer seeks agent voice clips with Range
+      // requests; answer 206 with the exact byte slice from R2.
+      const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(String(request.headers.get("Range") || "").trim());
+      let object = null, rangeStart = -1, rangeEnd = -1, totalSize = 0;
+      if (rangeMatch && (rangeMatch[1] || rangeMatch[2]) && typeof env.MEDIA_BUCKET.head === "function") {
+        const head = await env.MEDIA_BUCKET.head(key);
+        if (!head) return new Response("Not found", { status: 404 });
+        totalSize = Number(head.size || 0);
+        if (rangeMatch[1]) {
+          rangeStart = Number(rangeMatch[1]);
+          rangeEnd = rangeMatch[2] ? Math.min(Number(rangeMatch[2]), totalSize - 1) : totalSize - 1;
+        } else { // suffix range: last N bytes
+          const suffix = Math.min(Number(rangeMatch[2]), totalSize);
+          rangeStart = totalSize - suffix; rangeEnd = totalSize - 1;
+        }
+        if (!(rangeStart >= 0 && rangeEnd >= rangeStart && rangeStart < totalSize)) {
+          return new Response("Range not satisfiable", { status: 416, headers: { "Content-Range": `bytes */${totalSize}` } });
+        }
+        object = await env.MEDIA_BUCKET.get(key, { range: { offset: rangeStart, length: rangeEnd - rangeStart + 1 } });
+      } else {
+        object = await env.MEDIA_BUCKET.get(key);
+        totalSize = Number(object?.size || 0);
+      }
       if (!object) return new Response("Not found", { status: 404 });
       const headers = new Headers();
       headers.set("Content-Type", (object.httpMetadata && object.httpMetadata.contentType) || "application/octet-stream");
       headers.set("Cache-Control", (object.httpMetadata && object.httpMetadata.cacheControl) || "public, max-age=3600");
       headers.set("Access-Control-Allow-Origin", "*");
+      headers.set("Accept-Ranges", "bytes");
+      if (rangeStart >= 0) {
+        headers.set("Content-Range", `bytes ${rangeStart}-${rangeEnd}/${totalSize}`);
+        headers.set("Content-Length", String(rangeEnd - rangeStart + 1));
+        return new Response(object.body, { status: 206, headers });
+      }
+      if (totalSize > 0) headers.set("Content-Length", String(totalSize));
       return new Response(object.body, { headers });
     }
 
@@ -1004,10 +1033,13 @@ export default {
       const requestedKind = url.searchParams.get("kind");
       const isAdmin = auth.caller.email?.toLowerCase().replace(/\.+$/, "") === "mr4425390@gmail.com";
       if (requestedKind === "update" && !isAdmin) return jsonResponse({ error: "Only the admin can upload app updates" }, 403);
-      const kind = requestedKind === "reel" ? "reels" : requestedKind === "thumbnail" ? "thumbnails" : requestedKind === "update" ? "updates" : "posts";
+      // v7.1: admin voice replies to AI agents live under agent-voice/ and never expire
+      // (thread history), so only the admin may create them.
+      if (requestedKind === "agent-voice" && !isAdmin) return jsonResponse({ error: "Only the admin can upload agent voice replies" }, 403);
+      const kind = requestedKind === "reel" ? "reels" : requestedKind === "thumbnail" ? "thumbnails" : requestedKind === "update" ? "updates" : requestedKind === "agent-voice" ? "agent-voice" : "posts";
       const extension = (url.searchParams.get("extension") || mimeExtension(contentType)).replace(/[^a-z0-9]/gi, "").slice(0, 8) || "bin";
       const key = `${kind}/${auth.caller.sub}/${Date.now()}-${crypto.randomUUID()}.${extension}`;
-      const expiresAt = kind === "updates" ? 0 : Date.now() + 10 * 24 * 60 * 60 * 1000;
+      const expiresAt = (kind === "updates" || kind === "agent-voice") ? 0 : Date.now() + 10 * 24 * 60 * 60 * 1000;
       await env.MEDIA_BUCKET.put(key, request.body, {
         httpMetadata: { contentType, cacheControl: "public, max-age=3600" },
         customMetadata: {
@@ -4080,10 +4112,10 @@ body.no-blur{background:#000}
 #stage{position:fixed;inset:0}
 #stage.landscape{display:flex;align-items:center;justify-content:center;background:#000}
 #stage.landscape.blur{background:linear-gradient(160deg,#2a1454 0%,#12294d 55%,#3d1050 100%)}
-#poster{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.6;transition:opacity .45s ease}
+#poster{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:.6;transition:opacity .45s ease;pointer-events:none}
 #stage.landscape.blur #poster{opacity:1;filter:blur(40px) brightness(.6);transform:scale(1.15)}
 #stage.no-blur #poster,#stage.no-blur #art{display:none}
-#art{position:absolute;inset:0;display:grid;place-items:center;font-size:96px;color:rgba(255,255,255,.16)}
+#art{position:absolute;inset:0;display:grid;place-items:center;font-size:96px;color:rgba(255,255,255,.16);pointer-events:none}
 #player-slot{position:absolute;inset:0}
 #stage.landscape #player-slot{position:relative;inset:auto;width:100%;aspect-ratio:var(--ar) / 1;flex:none;z-index:1}
 #loading,#big-play,#banner{z-index:2}
@@ -4094,7 +4126,7 @@ background:rgba(16,10,38,.72);border:1px solid rgba(255,255,255,.2);border-radiu
 @keyframes spin{to{transform:rotate(360deg)}}
 #big-play{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:76px;height:76px;border-radius:50%;
 border:1px solid rgba(255,255,255,.35);background:rgba(16,10,38,.66);color:#fff;font-size:30px;cursor:pointer}
-#banner{position:absolute;left:12px;right:12px;bottom:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
+#banner{position:absolute;left:12px;right:12px;top:14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;
 background:rgba(16,10,38,.85);border:1px solid rgba(255,255,255,.22);border-radius:14px;padding:10px 14px;font-size:13px}
 #banner[hidden],#big-play[hidden]{display:none}
 #banner-text{flex:1;min-width:140px;color:#e6e0ff}
@@ -4136,7 +4168,7 @@ function noteMuted(m,force){
 }
 function showBanner(msg){bannerText.textContent=msg;banner.hidden=false;}
 function hideBanner(){banner.hidden=true;}
-function fadePoster(){if(posterEl&&!(CFG.landscape&&CFG.blur))posterEl.style.opacity="0";}
+function fadePoster(){if(posterEl){posterEl.style.pointerEvents="none";if(!(CFG.landscape&&CFG.blur))posterEl.style.opacity="0";}}
 function onReady(extra){
   var first=!state.ready;state.ready=true;loadingEl.style.display="none";
   if(first)emit("ready",extra);
@@ -4431,13 +4463,16 @@ async function agentRate(env, keyId, key, kind, amount = 1) {
     reelsDayCount: Number(doc.dayBucket) === day ? Number(doc.reelsDayCount || 0) : 0,
     callsHourBucket: hour, callsHourCount: Number(doc.callsHourBucket) === hour ? Number(doc.callsHourCount || 0) : 0,
     callsDayCount: Number(doc.dayBucket) === day ? Number(doc.callsDayCount || 0) : 0,
+    voiceDayCount: Number(doc.dayBucket) === day ? Number(doc.voiceDayCount || 0) : 0,
     lastCallAt: Number(doc.lastCallAt || 0), updatedAt: now
   };
   const perMinute = Math.max(1, Math.min(300, Number(key.perMinute || 30)));
   const reelsPerDay = Math.max(1, Math.min(2000, Number(key.reelsPerDay || 200)));
   const callsPerDay = Math.max(0, Math.min(100, Number(key.callsPerDay ?? 20)));
+  const voicePerDay = Math.max(0, Math.min(200, Number(key.voicePerDay ?? 50)));
   if (next.minuteCount + 1 > perMinute) return { ok: false, error: `Rate limit: ${perMinute} requests/minute`, retryAfterSeconds: 60 - Math.floor((now % 60000) / 1000) };
   if (kind === "reels" && next.reelsDayCount + amount > reelsPerDay) return { ok: false, error: `Daily reel cap reached (${reelsPerDay}/day)`, remainingToday: Math.max(0, reelsPerDay - next.reelsDayCount) };
+  if (kind === "voice" && next.voiceDayCount + amount > voicePerDay) return { ok: false, error: `Daily voice cap reached (${voicePerDay}/day)`, remainingToday: Math.max(0, voicePerDay - next.voiceDayCount) };
   if (kind === "call") {
     if (next.callsHourCount + 1 > 6) return { ok: false, error: "Call limit: 6 per hour" };
     if (next.callsDayCount + 1 > callsPerDay) return { ok: false, error: `Daily call cap reached (${callsPerDay}/day)` };
@@ -4446,8 +4481,9 @@ async function agentRate(env, keyId, key, kind, amount = 1) {
   next.minuteCount += 1; next.dayCount += 1;
   if (kind === "reels") next.reelsDayCount += amount;
   if (kind === "call") { next.callsHourCount += 1; next.callsDayCount += 1; next.lastCallAt = now; }
+  if (kind === "voice") next.voiceDayCount += amount;
   await fsPatch(env, `agentRate/${keyId}`, next).catch(() => null);
-  return { ok: true, reelsRemainingToday: Math.max(0, reelsPerDay - next.reelsDayCount), callsRemainingToday: Math.max(0, callsPerDay - next.callsDayCount) };
+  return { ok: true, reelsRemainingToday: Math.max(0, reelsPerDay - next.reelsDayCount), callsRemainingToday: Math.max(0, callsPerDay - next.callsDayCount), voiceRemainingToday: Math.max(0, voicePerDay - next.voiceDayCount) };
 }
 async function agentAdminUid(env) {
   if (cachedAdminUid) return cachedAdminUid;
@@ -4469,6 +4505,187 @@ async function agentPushAdmin(env, data) {
   const r = await webPairPushData(env, token, { ...data, recipientUid: uid, sentAt: String(Date.now()) }).catch(() => null);
   return { ok: !!(r && r.ok), uid };
 }
+
+// ---- AI voice messages (v7.1, API 63) -------------------------------------------
+// POST /agent/voice re-hosts a small audio clip into R2 under agent-voice/<keyId>/
+// and drops a type:"voice" message into the agent thread. Audio bytes and the
+// source URL are never written to the audit log (host + size + format only).
+const AGENT_VOICE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB hard cap, both input modes
+
+/** Magic-byte sniff: returns {ext, mimeType} for mp3/m4a/ogg/wav, else null.
+ *  The claimed Content-Type / file extension is never trusted. */
+function sniffAgentAudio(b) {
+  if (!b || b.length < 12) return null;
+  const tag = (o, n) => String.fromCharCode(...b.slice(o, o + n));
+  if (tag(0, 4) === "OggS") return { ext: "ogg", mimeType: "audio/ogg" };
+  if (tag(0, 4) === "RIFF" && tag(8, 4) === "WAVE") return { ext: "wav", mimeType: "audio/wav" };
+  if (tag(4, 4) === "ftyp") {
+    const brand = tag(8, 4);
+    if (["M4A ", "M4B ", "M4P ", "mp41", "mp42", "isom", "iso2", "iso5", "dash"].includes(brand))
+      return { ext: "m4a", mimeType: "audio/mp4" };
+    return null; // ftyp but a video/other brand — not a voice clip we accept
+  }
+  if (tag(0, 3) === "ID3") return { ext: "mp3", mimeType: "audio/mpeg" };
+  // MPEG audio frame sync: 11 sync bits, non-reserved version + layer.
+  if (b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && ((b[1] >> 3) & 0x3) !== 0x1 && ((b[1] >> 1) & 0x3) !== 0)
+    return { ext: "mp3", mimeType: "audio/mpeg" };
+  return null;
+}
+
+/** SSRF guard for agent-supplied audio URLs. https only, no credentials, port
+ *  443/default only, and no private / loopback / link-local / reserved hosts.
+ *  Note: the URL parser normalises exotic IPv4 forms (0x7f.1, 2130706433, …)
+ *  to dotted-quad before we see them. DNS rebinding cannot be pinned from a
+ *  Worker; Cloudflare's fetch additionally refuses private destinations. */
+function agentVoiceUrlError(u) {
+  if (u.protocol !== "https:") return "audioUrl must be an https:// URL";
+  if (u.username || u.password) return "audioUrl must not contain credentials";
+  if (u.port && u.port !== "443") return "audioUrl must use the default https port";
+  const host = u.hostname.toLowerCase().replace(/\.$/, "");
+  if (!host || !host.includes(".")) return "audioUrl host is not a public hostname";
+  if (host === "localhost" || /\.(local|internal|lan|home|corp|intranet)$/.test(host))
+    return "audioUrl host is not public";
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b2] = [Number(v4[1]), Number(v4[2])];
+    const priv = a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b2 >= 64 && b2 <= 127) || (a === 169 && b2 === 254) ||
+      (a === 172 && b2 >= 16 && b2 <= 31) || (a === 192 && (b2 === 0 || b2 === 168)) ||
+      (a === 198 && (b2 === 18 || b2 === 19 || b2 === 51)) || (a === 203 && b2 === 0);
+    if (priv) return "audioUrl host is a private/reserved address";
+    return "";
+  }
+  if (host.startsWith("[")) return "audioUrl must not use an IP-literal host";
+  return "";
+}
+
+class AgentVoiceError extends Error {
+  constructor(status, code, message) { super(message); this.status = status; this.code = code; }
+}
+
+/** Fetch an agent audio URL: manual redirects (≤3, re-validated per hop), one
+ *  10 s deadline for the whole chain, streamed body with the 2 MiB cap enforced
+ *  while reading (Content-Length is only a pre-check, never trusted). */
+async function fetchAgentVoiceBytes(rawUrl) {
+  let current;
+  try { current = new URL(String(rawUrl || "").trim()); }
+  catch (_) { throw new AgentVoiceError(400, "BAD_URL", "audioUrl is not a valid URL"); }
+  const deadline = Date.now() + 10000;
+  for (let hop = 0; hop <= 3; hop++) {
+    const hostError = agentVoiceUrlError(current);
+    if (hostError) throw new AgentVoiceError(400, "SSRF_BLOCKED", hostError);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new AgentVoiceError(502, "FETCH_TIMEOUT", "audioUrl fetch timed out (10s)");
+    let resp;
+    try {
+      resp = await fetch(current.toString(), {
+        redirect: "manual",
+        signal: AbortSignal.timeout(remaining),
+        headers: { "Accept": "audio/*", "User-Agent": "ConvoChat-AgentVoice/7.1" }
+      });
+    } catch (e) {
+      const timedOut = e && (e.name === "TimeoutError" || e.name === "AbortError");
+      throw new AgentVoiceError(502, timedOut ? "FETCH_TIMEOUT" : "FETCH_FAILED",
+        timedOut ? "audioUrl fetch timed out (10s)" : "Could not fetch audioUrl");
+    }
+    if (resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get("Location");
+      try { await resp.body?.cancel(); } catch (_) {}
+      if (!loc) throw new AgentVoiceError(502, "FETCH_FAILED", "audioUrl redirect had no Location");
+      if (hop === 3) throw new AgentVoiceError(502, "TOO_MANY_REDIRECTS", "audioUrl redirected more than 3 times");
+      try { current = new URL(loc, current); }
+      catch (_) { throw new AgentVoiceError(502, "FETCH_FAILED", "audioUrl redirect target is invalid"); }
+      continue;
+    }
+    if (!resp.ok) {
+      try { await resp.body?.cancel(); } catch (_) {}
+      throw new AgentVoiceError(502, "FETCH_FAILED", `audioUrl returned HTTP ${resp.status}`);
+    }
+    const declared = Number(resp.headers.get("Content-Length") || 0);
+    if (declared > AGENT_VOICE_MAX_BYTES) {
+      try { await resp.body?.cancel(); } catch (_) {}
+      throw new AgentVoiceError(413, "TOO_LARGE", "Voice clip exceeds the 2 MiB limit");
+    }
+    if (!resp.body) throw new AgentVoiceError(502, "FETCH_FAILED", "audioUrl returned no body");
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        if (Date.now() > deadline) throw new AgentVoiceError(502, "FETCH_TIMEOUT", "audioUrl fetch timed out (10s)");
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > AGENT_VOICE_MAX_BYTES) {
+          try { await reader.cancel(); } catch (_) {}
+          throw new AgentVoiceError(413, "TOO_LARGE", "Voice clip exceeds the 2 MiB limit");
+        }
+        chunks.push(value);
+      }
+    } finally { try { reader.releaseLock(); } catch (_) {} }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return { bytes: out, host: current.hostname.toLowerCase() };
+  }
+  throw new AgentVoiceError(502, "TOO_MANY_REDIRECTS", "audioUrl redirected more than 3 times");
+}
+
+/** Decode audioBase64 (raw or data: URI) with the size cap checked on the
+ *  encoded length before decoding, so oversized payloads never allocate. */
+function decodeAgentVoiceBase64(raw) {
+  let b64 = String(raw || "").trim();
+  const dataUri = b64.match(/^data:[^;,]*;base64,([\s\S]*)$/i);
+  if (dataUri) b64 = dataUri[1];
+  b64 = b64.replace(/\s+/g, "");
+  if (!b64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64) || b64.length % 4 === 1)
+    throw new AgentVoiceError(400, "BAD_BASE64", "audioBase64 is not valid base64");
+  if (Math.floor(b64.length * 3 / 4) > AGENT_VOICE_MAX_BYTES + 3)
+    throw new AgentVoiceError(413, "TOO_LARGE", "Voice clip exceeds the 2 MiB limit");
+  let bin;
+  try { bin = atob(b64); } catch (_) { throw new AgentVoiceError(400, "BAD_BASE64", "audioBase64 is not valid base64"); }
+  if (bin.length > AGENT_VOICE_MAX_BYTES)
+    throw new AgentVoiceError(413, "TOO_LARGE", "Voice clip exceeds the 2 MiB limit");
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** Thread messages via a structured query on the subcollection (orderBy
+ *  createdAt), so long threads are not truncated by the list endpoint's
+ *  200-document page. since>0 pages forward (ASC); otherwise latest page
+ *  (DESC, reversed for display). Falls back to the capped list on error. */
+async function agentThreadMessages(env, keyId, since, limit) {
+  try {
+    const { a, t } = await fsAuth(env);
+    const structuredQuery = {
+      from: [{ collectionId: "messages" }],
+      orderBy: [{ field: { fieldPath: "createdAt" }, direction: since > 0 ? "ASCENDING" : "DESCENDING" }],
+      limit
+    };
+    if (since > 0) structuredQuery.where = {
+      fieldFilter: { field: { fieldPath: "createdAt" }, op: "GREATER_THAN", value: toFV(since) }
+    };
+    const r = await fetch(
+      `https://firestore.googleapis.com/v1/projects/${a.project_id}/databases/(default)/documents/agentThreads/${keyId}:runQuery`,
+      { method: "POST", headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ structuredQuery }) });
+    if (!r.ok) throw Error(`Firestore query ${r.status}`);
+    const rows = await r.json();
+    const msgs = (Array.isArray(rows) ? rows : []).filter(x => x.document).map(x => ({
+      id: String(x.document.name || "").split("/").pop(),
+      data: Object.fromEntries(Object.entries(x.document.fields || {}).map(([k, v]) => [k, fromFV(v)]))
+    }));
+    if (since <= 0) msgs.reverse();
+    return msgs;
+  } catch (_) {
+    const rows = await firestoreListWithIds(env, `agentThreads/${keyId}/messages`).catch(() => []);
+    const sorted = rows.filter(x => Number(x.data.createdAt || 0) > since)
+      .sort((x, y) => Number(x.data.createdAt || 0) - Number(y.data.createdAt || 0));
+    return since > 0 ? sorted.slice(0, limit) : sorted.slice(-limit);
+  }
+}
+
 async function handleAgentApi(request, env, ctx, url, path) {
   const ip = agentIp(request);
   const userAgent = String(request.headers.get("User-Agent") || "").slice(0, 160);
@@ -4499,7 +4716,7 @@ async function handleAgentApi(request, env, ctx, url, path) {
         totalPosts: Number(key.totalPosts || 0),
         queue: { queued: queueRows.filter(x => x.data.status === "queued").length,
                  published: queueRows.filter(x => x.data.status === "published").length },
-        limits: { reelsRemainingToday: rate.reelsRemainingToday, callsRemainingToday: rate.callsRemainingToday } });
+        limits: { reelsRemainingToday: rate.reelsRemainingToday, callsRemainingToday: rate.callsRemainingToday, voiceRemainingToday: rate.voiceRemainingToday } });
     }
 
     if (path === "/agent/reels" && request.method === "POST") {
@@ -4624,15 +4841,92 @@ async function handleAgentApi(request, env, ctx, url, path) {
         note: "Admin replies are visible in Admin → AI Agent API → thread. Poll GET /agent/status for activity." });
     }
 
-    if (path === "/agent/messages" && request.method === "GET") {
-      const rows = await firestoreListWithIds(env, `agentThreads/${keyId}/messages`).catch(() => []);
-      const messages = rows.map(x => ({ ...x.data, id: x.id }))
-        .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0)).slice(-50)
-        .map(m => ({ id: m.id, sender: m.sender, text: m.text, createdAt: m.createdAt }));
-      return jsonResponse({ success: true, messages });
+    if (path === "/agent/voice" && request.method === "POST") {
+      if (!scopes.includes("voice") && !scopes.includes("message") && !scopes.includes("call"))
+        return jsonResponse({ success: false, error: "This key has no voice scope" }, 403);
+      const payload = await request.json().catch(() => ({}));
+      const audioUrl = typeof payload.audioUrl === "string" ? payload.audioUrl.trim() : "";
+      const audioBase64 = typeof payload.audioBase64 === "string" ? payload.audioBase64.trim() : "";
+      if (!!audioUrl === !!audioBase64)
+        return jsonResponse({ success: false, code: "VOICE_INPUT",
+          error: "Send exactly one of {\"audioUrl\":\"https://…/clip.mp3\"} or {\"audioBase64\":\"…\"} (mp3/m4a/ogg/wav, max 2 MiB). Optional: durationSec, text." }, 400);
+      const durationSec = Math.max(0, Math.min(3600,
+        Math.round(Number(payload.durationSec ?? payload.voiceDurationSec ?? 0)) || 0));
+      const caption = String(payload.text || payload.caption || "").trim().slice(0, 500);
+      const rate = await agentRate(env, keyId, key, "voice");
+      if (!rate.ok) { await audit("agent_voice", 429, rate.error); return jsonResponse({ success: false, error: rate.error, code: "RATE_LIMIT", remainingToday: rate.remainingToday }, 429); }
+      if (!env.MEDIA_BUCKET || typeof env.MEDIA_BUCKET.put !== "function") {
+        await audit("agent_voice", 503, "R2 media binding missing");
+        return jsonResponse({ success: false, error: "Voice storage is not configured on this server", code: "R2_MISSING" }, 503);
+      }
+      let bytes, sourceHost = "";
+      try {
+        if (audioUrl) { const got = await fetchAgentVoiceBytes(audioUrl); bytes = got.bytes; sourceHost = got.host; }
+        else bytes = decodeAgentVoiceBase64(audioBase64);
+      } catch (e) {
+        const status = e instanceof AgentVoiceError ? e.status : 502;
+        const code = e instanceof AgentVoiceError ? e.code : "FETCH_FAILED";
+        const message = e instanceof AgentVoiceError ? e.message : "Could not read the voice clip";
+        await audit("agent_voice", status, `${code}: ${message}${audioUrl ? " (url input)" : " (base64 input)"}`);
+        return jsonResponse({ success: false, error: message, code }, status);
+      }
+      const sniffed = sniffAgentAudio(bytes);
+      if (!sniffed) {
+        await audit("agent_voice", 415, `unsupported audio (${bytes.length}B, ${audioUrl ? "url" : "base64"} input)`);
+        return jsonResponse({ success: false, code: "UNSUPPORTED_AUDIO",
+          error: "Only mp3, m4a, ogg or wav voice clips are accepted (checked by file content, not extension)" }, 415);
+      }
+      const now = Date.now();
+      const id = crypto.randomUUID().replace(/-/g, "").slice(0, 20);
+      const objectKey = `agent-voice/${keyId}/${id}.${sniffed.ext}`;
+      await env.MEDIA_BUCKET.put(objectKey, bytes, {
+        httpMetadata: { contentType: sniffed.mimeType, cacheControl: "public, max-age=3600" },
+        customMetadata: { ownerKeyId: keyId, kind: "agent-voice", expiresAt: "0", sizeBytes: String(bytes.length) }
+      });
+      const voiceUrl = `${url.origin}/media/f/${objectKey}`;
+      const text = caption || "🎙️ Voice message";
+      await firestoreSet(env, `agentThreads/${keyId}`, {
+        id: keyId, keyId, label, status: "open", createdAt: now, updatedAt: now, lastMessage: text, lastSender: "agent"
+      }).catch(() => null);
+      await firestoreSet(env, `agentThreads/${keyId}/messages/${id}`, {
+        id, sender: "agent", type: "voice", text, voiceUrl,
+        voiceDurationSec: durationSec, mimeType: sniffed.mimeType, sizeBytes: bytes.length,
+        createdAt: now, readAt: 0, status: "sent"
+      });
+      const push = await agentPushAdmin(env, {
+        title: `🎙️ ${label}`, body: caption || `Voice message${durationSec > 0 ? ` (${Math.floor(durationSec / 60)}:${String(durationSec % 60).padStart(2, "0")})` : ""}`,
+        senderId: `agent:${keyId}`, senderName: label, senderProfileUrl: "",
+        notificationType: "agent_message", targetId: keyId
+      });
+      touch();
+      // Audit carries format/size/source-host only — never the audio or full URL.
+      await audit("agent_voice", 200,
+        `${sniffed.ext} ${bytes.length}B ${durationSec}s via ${audioUrl ? `url ${sourceHost}` : "base64"}${caption ? ` — ${caption.slice(0, 120)}` : ""}`,
+        { accepted: 1 });
+      return jsonResponse({ success: true, apiVersion: WORKER_API_VERSION, messageId: id, voiceUrl,
+        voiceDurationSec: durationSec, mimeType: sniffed.mimeType, sizeBytes: bytes.length,
+        adminNotified: push.ok, voiceRemainingToday: rate.voiceRemainingToday,
+        note: "Admin can play this in Admin → AI Agent API → thread and may reply with text or voice. Poll GET /agent/messages?since=<last createdAt> for replies." });
     }
 
-    return jsonResponse({ success: false, error: `Unknown agent route ${path}. Use POST /agent/reels, GET /agent/status, POST /agent/call-admin, POST /agent/message, GET /agent/messages` }, 404);
+    if (path === "/agent/messages" && request.method === "GET") {
+      const since = Math.max(0, Math.floor(Number(url.searchParams.get("since") || 0)) || 0);
+      const limit = Math.max(1, Math.min(200, Math.floor(Number(url.searchParams.get("limit") || 50)) || 50));
+      const rows = await agentThreadMessages(env, keyId, since, limit);
+      const messages = rows.map(x => {
+        const m = x.data || {};
+        return {
+          id: x.id, sender: m.sender || "", type: m.type || "text", text: m.text || "",
+          voiceUrl: m.voiceUrl || "", voiceDurationSec: Number(m.voiceDurationSec || 0),
+          mimeType: m.mimeType || "", sizeBytes: Number(m.sizeBytes || 0),
+          createdAt: Number(m.createdAt || 0)
+        };
+      });
+      return jsonResponse({ success: true, messages, count: messages.length, since, limit,
+        nextSince: messages.length ? messages[messages.length - 1].createdAt : since });
+    }
+
+    return jsonResponse({ success: false, error: `Unknown agent route ${path}. Use POST /agent/reels, GET /agent/status, POST /agent/call-admin, POST /agent/message, POST /agent/voice, GET /agent/messages` }, 404);
   } catch (error) {
     return jsonResponse({ success: false, error: String(error?.message || "Agent API failed").slice(0, 300) }, 500);
   }

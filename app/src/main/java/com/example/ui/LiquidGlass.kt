@@ -206,11 +206,20 @@ fun Modifier.dynamicLiquidGlass(shape: Shape, strength: Float = 1f): Modifier {
 @Composable
 fun LiquidLogoTile(size: Dp = 156.dp, orbit: Boolean = false, modifier: Modifier = Modifier) {
     val reduceMotion = rememberReduceMotion()
-    val motion = rememberInfiniteTransition(label = "tile")
-    val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(11_000, easing = LinearEasing)), label = "tile_spin")
-    val breatheAnim by motion.animateFloat(.97f, 1.03f, infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "tile_breathe")
-    val spin = if (reduceMotion) 40f else spinAnim
-    val breathe = if (reduceMotion) 1f else breatheAnim
+    // Reduce motion: static tile, no infinite transition instantiated at all
+    // (same branch shape as LiquidGlassBackground).
+    val spin: Float
+    val breathe: Float
+    if (reduceMotion) {
+        spin = 40f
+        breathe = 1f
+    } else {
+        val motion = rememberInfiniteTransition(label = "tile")
+        val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(11_000, easing = LinearEasing)), label = "tile_spin")
+        val breatheAnim by motion.animateFloat(.97f, 1.03f, infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "tile_breathe")
+        spin = spinAnim
+        breathe = breatheAnim
+    }
     val shape = RoundedCornerShape(size * .30f)
     Box(modifier.size(size * 1.55f, size * 1.38f), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
@@ -258,8 +267,14 @@ fun LiquidWordmark(fontSize: Int = 40, modifier: Modifier = Modifier) {
 @Composable
 fun LiquidWaveform(modifier: Modifier = Modifier, bars: Int = 9, lines: Boolean = true, active: Boolean = true) {
     val reduceMotion = rememberReduceMotion()
-    val tAnim by rememberInfiniteTransition(label = "wave").animateFloat(0f, (2 * PI).toFloat(), infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "wave_t")
-    val t = if (reduceMotion || !active) 0.8f else tAnim
+    // Reduce motion (or inactive): static wave, no infinite transition at all.
+    val t: Float
+    if (reduceMotion || !active) {
+        t = 0.8f
+    } else {
+        val tAnim by rememberInfiniteTransition(label = "wave").animateFloat(0f, (2 * PI).toFloat(), infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "wave_t")
+        t = tAnim
+    }
     Canvas(modifier.height(30.dp).width(if (lines) 260.dp else 120.dp)) {
         val cx = size.width / 2f; val cy = size.height / 2f
         val gap = 6.dp.toPx(); val bw = 3.dp.toPx()

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -230,7 +231,6 @@ fun ProfileDrawerHost(
                     showShield = isAdmin || isStaff,
                     isStaff = isStaff,
                     notificationBadge = notificationBadge,
-                    onSearch = { onDismiss(); onSearch() },
                     onShield = { onDismiss(); onAdminCenter() },
                     onNotifications = { onDismiss(); onNotifications() },
                     onAvatar = { onDismiss(); onAvatar() }
@@ -274,7 +274,6 @@ private fun DrawerHeader(
     showShield: Boolean,
     isStaff: Boolean,
     notificationBadge: Int,
-    onSearch: () -> Unit,
     onShield: () -> Unit,
     onNotifications: () -> Unit,
     onAvatar: () -> Unit
@@ -298,9 +297,8 @@ private fun DrawerHeader(
             maxLines = 1
         )
         Spacer(Modifier.weight(1f))
-        IconButton(onClick = onSearch, modifier = Modifier.size(40.dp)) {
-            Icon(Icons.Outlined.Search, contentDescription = tr("Search people and media"))
-        }
+        // No header search icon: the labelled "Search people and media" row
+        // below is the single search entry in the drawer.
         if (showShield) {
             IconButton(onClick = onShield, modifier = Modifier.size(40.dp)) {
                 Icon(
@@ -384,7 +382,7 @@ private fun PremiumCard(user: User?, onPremium: () -> Unit) {
                         appLanguage == "bn" -> "আরও ফিচার আনলক করুন"
                         else -> "Unlock more features"
                     },
-                    color = Color(0xFFB7A6E8), fontSize = 11.5.sp, fontWeight = FontWeight.Medium
+                    color = Color(0xFFB7A6E8), fontSize = 12.sp, fontWeight = FontWeight.Medium
                 )
                 Spacer(Modifier.height(9.dp))
                 Row(
@@ -392,6 +390,7 @@ private fun PremiumCard(user: User?, onPremium: () -> Unit) {
                         .clip(RoundedCornerShape(50))
                         .background(Brush.linearGradient(listOf(Color(0xFFFFD766), Color(0xFFFFB300))))
                         .clickable(onClick = onPremium)
+                        .heightIn(min = 48.dp)
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -459,6 +458,7 @@ private fun DarkAndLanguageCard(darkMode: Boolean, onDarkModeChange: (Boolean) -
                                 else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
                             )
                             .clickable { AppLanguage.set(context, code) }
+                            .heightIn(min = 48.dp)
                             .padding(horizontal = 12.dp, vertical = 5.dp)
                             .semantics { contentDescription = if (code == "bn") "বাংলা" else "English" },
                         contentAlignment = Alignment.Center

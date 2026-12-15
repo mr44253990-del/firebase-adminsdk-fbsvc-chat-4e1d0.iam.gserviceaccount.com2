@@ -84,13 +84,24 @@ private fun pageStyle(page: String): PageStyle = when (page) {
 @Composable
 fun SettingsPageHero(page: String, title: String, subtitle: String, onBack: () -> Unit) {
     val style = pageStyle(page)
-    val transition = rememberInfiniteTransition(label = "settings_hero")
-    val drift by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(5200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "hero_drift")
+    // Reduce motion: static banner, no infinite transition instantiated at all.
+    val reduceMotion = rememberReduceMotion()
+    val drift: Float
+    if (reduceMotion) {
+        drift = 0.5f
+    } else {
+        val transition = rememberInfiniteTransition(label = "settings_hero")
+        val driftAnim by transition.animateFloat(0f, 1f, infiniteRepeatable(tween(5200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "hero_drift")
+        drift = driftAnim
+    }
     Box(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(28.dp))
             .background(Brush.linearGradient(style.colors, start = Offset(0f, 0f), end = Offset(900f * (0.6f + drift * .4f), 420f)))
+            // Dark scrim, strongest behind the title/subtitle, so white text
+            // stays readable on the lightest page gradients (sounds/viewers).
+            .background(Brush.horizontalGradient(listOf(Color.Black.copy(alpha = .34f), Color.Black.copy(alpha = .18f), Color.Transparent)))
             .drawBehind {
                 // Glass bubbles drifting inside the banner
                 drawCircle(Color.White.copy(alpha = .16f), radius = size.height * .55f, center = Offset(size.width * (.86f - drift * .05f), size.height * .1f))
@@ -107,7 +118,7 @@ fun SettingsPageHero(page: String, title: String, subtitle: String, onBack: () -
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(title, color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 21.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (subtitle.isNotBlank()) Text(subtitle, color = Color.White.copy(alpha = .86f), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (subtitle.isNotBlank()) Text(subtitle, color = Color.White.copy(alpha = .92f), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             Box(
                 Modifier.padding(end = 6.dp).size(48.dp).clip(RoundedCornerShape(16.dp))

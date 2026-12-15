@@ -4144,7 +4144,7 @@ fun ReelsFeedScreen(
         IconButton(
             onClick = onClose,
             modifier = Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.statusBars)
-                .padding(10.dp).size(40.dp).background(Color.Black.copy(.28f), CircleShape)
+                .padding(10.dp).size(44.dp).background(Color.Black.copy(.28f), CircleShape)
                 .border(1.dp, Color.White.copy(alpha = .18f), CircleShape)
         ) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White, modifier = Modifier.size(20.dp)) }
         Row(
@@ -4163,7 +4163,7 @@ fun ReelsFeedScreen(
                         Toast.LENGTH_SHORT
                     ).show()
                 },
-                modifier = Modifier.size(40.dp)
+                modifier = Modifier.size(44.dp)
                     .then(
                         if (autoScroll) Modifier.background(
                             MaterialTheme.colorScheme.primary.copy(alpha = .85f), CircleShape
@@ -4172,16 +4172,16 @@ fun ReelsFeedScreen(
             ) {
                 Icon(Icons.Default.Repeat, "Auto-scroll • অটো পরের ভিডিও", tint = Color.White, modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = { showSearch = true }, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = { showSearch = true }, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Default.Search, "Search reels • রিলস খুঁজুন", tint = Color.White, modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = { showOffline = true }, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = { showOffline = true }, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Default.Download, "Offline videos • অফলাইন ভিডিও", tint = Color.White, modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = { showSubmitLink = true }, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = { showSubmitLink = true }, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Outlined.Link, "Submit a YouTube/TikTok link", tint = Color.White, modifier = Modifier.size(20.dp))
             }
-            IconButton(onClick = onCreateReel, modifier = Modifier.size(40.dp)) {
+            IconButton(onClick = onCreateReel, modifier = Modifier.size(44.dp)) {
                 Icon(Icons.Default.Add, "Create reel", tint = Color.White, modifier = Modifier.size(20.dp))
             }
         }
@@ -4190,7 +4190,7 @@ fun ReelsFeedScreen(
                 shape = CircleShape, color = Color.Black.copy(alpha = .5f),
                 modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 12.dp)
             ) {
-                Text("Offline • অফলাইন ভিডিও", color = Color.White, fontSize = 11.sp,
+                Text("Offline • অফলাইন ভিডিও", color = Color.White, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
             }
         }
@@ -4402,11 +4402,15 @@ private fun ImmersiveVideoPage(
             }
         }
         Box(Modifier.fillMaxWidth().fillMaxHeight(.45f).align(Alignment.BottomCenter).background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .55f)))))
-        // Embed: gesture overlay covers only the left 55% so TikTok/YouTube's
-        // own right rail (like/comment/share) stays clickable (v6.9).
+        // Embed: gesture overlay only left 45% and clear of top/bottom
+        // provider controls (progress/description/volume) so their UI and
+        // our rail both stay clickable. NOTE: TikTok/YouTube embeds have NO
+        // like/comment rail of their own — Convo rail below provides it.
         Box(
-            Modifier.align(Alignment.CenterStart).fillMaxHeight()
-                .fillMaxWidth(if (isEmbed) .55f else 1f)
+            Modifier.align(Alignment.CenterStart)
+                .padding(top = if (isEmbed) 120.dp else 0.dp, bottom = if (isEmbed) 190.dp else 0.dp)
+                .fillMaxHeight()
+                .fillMaxWidth(if (isEmbed) .45f else 1f)
                 .pointerInput(post.id) {
             detectTapGestures(
                 onTap = { isPaused = !isPaused },
@@ -4466,14 +4470,14 @@ private fun ImmersiveVideoPage(
                 ) {
                     Icon(Icons.Default.VolumeOff, "Unmute", tint = Color.White, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Muted • শব্দ বন্ধ — tap", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text("Muted • শব্দ বন্ধ — tap", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        // Native reels keep the Convo rail; embeds use TikTok/YouTube's own
-        // UI (controls=1) so the rail would only duplicate/block it (v6.9).
-        if (!isEmbed) Column(
+        // Convo rail on EVERY reel: provider embeds render no like/comment
+        // buttons at all, so hiding this left embeds with no way to react.
+        Column(
             Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.navigationBars)
                 .padding(end = 8.dp, bottom = 64.dp)
                 .background(Color.Black.copy(alpha = .42f), RoundedCornerShape(28.dp))
@@ -4482,7 +4486,7 @@ private fun ImmersiveVideoPage(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            owner?.let { person ->
+            if (!isEmbed) owner?.let { person ->
                 Box(contentAlignment = Alignment.BottomCenter) {
                     AsyncImage(
                         person.profileImageUrl.ifBlank { null }, person.name,
@@ -4503,7 +4507,11 @@ private fun ImmersiveVideoPage(
                 popTrigger = reacted
             ) {
                 haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                optimisticReaction = !reacted; viewModel.reactToPost(post.id, "❤️")
+                optimisticReaction = !reacted
+                viewModel.reactToPost(post.id, "❤️") {
+                    optimisticReaction = null
+                    Toast.makeText(context, "Like হয়নি — আবার চেষ্টা করুন", Toast.LENGTH_SHORT).show()
+                }
             }
             ReelSideAction(Icons.Outlined.ChatBubbleOutline, post.comments.size.toString()) { showComments = true }
             ReelSideAction(Icons.Default.Share, "Share") {
@@ -4514,182 +4522,116 @@ private fun ImmersiveVideoPage(
                 ).filter { it.isNotBlank() }.distinct().joinToString("\n")
                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
             }
-            ReelSideAction(Icons.Default.Download, "Download") {
+            if (!isEmbed) ReelSideAction(Icons.Default.Download, "Download") {
                 val msg = com.example.data.OfflineReels.downloadOne(context, post)
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
-            Box {
-                ReelSideAction(Icons.Default.MoreVert, "More") { showOverflow = true }
-                DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
-                    if (post.sourceUrl.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("Open original • মূল ভিডিও") },
-                            leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
-                            onClick = {
-                                showOverflow = false
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl)))
-                                }
-                            }
-                        )
-                    }
-                    DropdownMenuItem(
-                        text = { Text("Copy link") },
-                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                        onClick = {
-                            showOverflow = false
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val link = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Convo reel link", link))
-                            Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (isSaved) "Saved • সেভ করা" else "Save • সেভ করুন") },
-                        leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder, null) },
-                        onClick = {
-                            showOverflow = false
-                            viewModel.toggleSavedPost(post.id)
-                            Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (soundOn) "Mute • শব্দ বন্ধ" else "Sound on • শব্দ চালু") },
-                        leadingIcon = { Icon(if (soundOn) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null) },
-                        onClick = { showOverflow = false; setSoundOn(!soundOn) }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Offline videos • অফলাইন ভিডিও") },
-                        leadingIcon = { Icon(Icons.Default.Download, null) },
-                        onClick = { showOverflow = false; onOpenOffline() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Search reels • রিলস খুঁজুন") },
-                        leadingIcon = { Icon(Icons.Default.Search, null) },
-                        onClick = { showOverflow = false; onOpenSearch() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Not interested") },
-                        leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
-                        onClick = { showOverflow = false; onNotInterested() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Report") },
-                        leadingIcon = { Icon(Icons.Default.Flag, null) },
-                        onClick = {
-                            showOverflow = false
-                            viewModel.submitUserReport(post.senderId, "reel_report", "Reel ${post.id}: ${post.title.take(120)}") { _, message ->
-                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    )
-                }
-            }
         }
-
-
-        if (isEmbed) {
-            // One small Convo menu above the caption; provider rail stays free.
-            Box(
-                Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.navigationBars)
-                    .padding(end = 10.dp, bottom = 118.dp)
+        // ⋮ menu at the TOP (Rakib): one menu for native + embed reels.
+        Box(
+            Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars)
+                .padding(top = 62.dp, end = 10.dp)
+        ) {
+            IconButton(
+                onClick = { showOverflow = true },
+                modifier = Modifier.size(44.dp)
+                    .background(Color.Black.copy(alpha = .42f), CircleShape)
+                    .border(1.dp, Color.White.copy(alpha = .18f), CircleShape)
             ) {
-                IconButton(
-                    onClick = { showOverflow = true },
-                    modifier = Modifier.size(38.dp)
-                        .background(Color.Black.copy(alpha = .42f), CircleShape)
-                        .border(1.dp, Color.White.copy(alpha = .18f), CircleShape)
-                ) {
-                    Icon(Icons.Default.MoreVert, "More • আরো", tint = Color.White, modifier = Modifier.size(20.dp))
-                }
-                DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
-                    DropdownMenuItem(
-                        text = { Text(if (isSaved) "Saved • সেভ করা" else "Save • সেভ করুন") },
-                        leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder, null) },
-                        onClick = {
-                            showOverflow = false
-                            viewModel.toggleSavedPost(post.id)
-                            Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
-                        }
-                    )
-                    if (post.sourceUrl.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("Open original • মূল ভিডিও") },
-                            leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
-                            onClick = {
-                                showOverflow = false
-                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl))) }
-                            }
-                        )
+                Icon(Icons.Default.MoreVert, "More • আরো", tint = Color.White, modifier = Modifier.size(21.dp))
+            }
+            DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
+                DropdownMenuItem(
+                    text = { Text(if (isSaved) "Saved • সেভ করা" else "Save • সেভ করুন") },
+                    leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder, null) },
+                    onClick = {
+                        showOverflow = false
+                        viewModel.toggleSavedPost(post.id)
+                        Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
                     }
-                    DropdownMenuItem(
-                        text = { Text("Copy Convo link • লিংক কপি") },
-                        leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                        onClick = {
-                            showOverflow = false
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val link = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Convo reel link", link))
-                            Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                )
+                if (!isEmbed) DropdownMenuItem(
+                    text = { Text("Download • ডাউনলোড") },
+                    leadingIcon = { Icon(Icons.Default.Download, null) },
+                    onClick = {
+                        showOverflow = false
+                        Toast.makeText(context, com.example.data.OfflineReels.downloadOne(context, post), Toast.LENGTH_LONG).show()
+                    }
+                ) else DropdownMenuItem(
+                    text = { Text("Download হয় না — TikTok/YouTube নিয়মে নিষেধ, Save করে রাখুন", fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.Download, null) },
+                    onClick = {
+                        showOverflow = false
+                        if (!isSaved) viewModel.toggleSavedPost(post.id)
+                        Toast.makeText(context, "Save করা হয়েছে • Saved", Toast.LENGTH_SHORT).show()
+                    }
+                )
+                if (post.sourceUrl.isNotBlank()) DropdownMenuItem(
+                    text = { Text("Open original • মূল ভিডিও (ওখানে like/comment)") },
+                    leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
+                    onClick = {
+                        showOverflow = false
+                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl))) }
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Share Convo link • শেয়ার") },
+                    leadingIcon = { Icon(Icons.Default.Share, null) },
+                    onClick = {
+                        showOverflow = false
+                        val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                        val shareText = listOf(post.title.ifBlank { post.text }, deepLink)
+                            .filter { it.isNotBlank() }.distinct().joinToString("\n")
+                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Copy link • লিংক কপি") },
+                    leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
+                    onClick = {
+                        showOverflow = false
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val link = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                        clipboard.setPrimaryClip(ClipData.newPlainText("Convo reel link", link))
+                        Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text(if (soundOn) "Mute • শব্দ বন্ধ" else "Sound on • শব্দ চালু") },
+                    leadingIcon = { Icon(if (soundOn) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null) },
+                    onClick = { showOverflow = false; setSoundOn(!soundOn) }
+                )
+                DropdownMenuItem(
+                    text = { Text("Offline videos • অফলাইন ভিডিও") },
+                    leadingIcon = { Icon(Icons.Default.Download, null) },
+                    onClick = { showOverflow = false; onOpenOffline() }
+                )
+                DropdownMenuItem(
+                    text = { Text("Search reels • রিলস খুঁজুন") },
+                    leadingIcon = { Icon(Icons.Default.Search, null) },
+                    onClick = { showOverflow = false; onOpenSearch() }
+                )
+                DropdownMenuItem(
+                    text = { Text("Not interested") },
+                    leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
+                    onClick = { showOverflow = false; onNotInterested() }
+                )
+                DropdownMenuItem(
+                    text = { Text("Report") },
+                    leadingIcon = { Icon(Icons.Default.Flag, null) },
+                    onClick = {
+                        showOverflow = false
+                        viewModel.submitUserReport(post.senderId, "reel_report", "Reel ${post.id}: ${post.title.take(120)}") { _, message ->
+                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
                         }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Share Convo link • শেয়ার") },
-                        leadingIcon = { Icon(Icons.Default.Share, null) },
-                        onClick = {
-                            showOverflow = false
-                            val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
-                            val shareText = listOf(post.title.ifBlank { post.text }, deepLink)
-                                .filter { it.isNotBlank() }.distinct().joinToString("\n")
-                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (soundOn) "Mute • শব্দ বন্ধ" else "Sound on • শব্দ চালু") },
-                        leadingIcon = { Icon(if (soundOn) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null) },
-                        onClick = { showOverflow = false; setSoundOn(!soundOn) }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Offline videos • অফলাইন ভিডিও") },
-                        leadingIcon = { Icon(Icons.Default.Download, null) },
-                        onClick = { showOverflow = false; onOpenOffline() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Search reels • রিলস খুঁজুন") },
-                        leadingIcon = { Icon(Icons.Default.Search, null) },
-                        onClick = { showOverflow = false; onOpenSearch() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Not interested") },
-                        leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
-                        onClick = { showOverflow = false; onNotInterested() }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Report") },
-                        leadingIcon = { Icon(Icons.Default.Flag, null) },
-                        onClick = {
-                            showOverflow = false
-                            viewModel.submitUserReport(post.senderId, "reel_report", "Reel ${post.id}: ${post.title.take(120)}") { _, message ->
-                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                "TikTok/YouTube ভিডিও download হয় না — Save করে রাখুন",
-                                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        },
-                        onClick = { showOverflow = false }
-                    )
-                }
+                    }
+                )
             }
         }
 
         Column(
             Modifier.align(Alignment.BottomStart).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(start = 16.dp, end = if (isEmbed) 48.dp else 72.dp, bottom = 16.dp)
+                .padding(start = 16.dp, end = 76.dp, bottom = 16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(post.senderName, color = Color.White, fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.titleMedium)
@@ -4782,7 +4724,7 @@ private fun ImmersiveVideoPage(
                     Spacer(Modifier.width(6.dp))
                     OutlinedTextField(comment, { comment = it.take(600) }, modifier = Modifier.weight(1f), placeholder = { Text(if(replyingToComment==null)"Add a comment…" else "Write a reply…") }, maxLines = 3, shape = RoundedCornerShape(24.dp))
                     CommentStickerToggle(reelStickersOpen) { reelStickersOpen = !reelStickersOpen }
-                    FilledIconButton(onClick = { if (comment.isNotBlank()) { val target=replyingToComment; viewModel.commentOnPost(post.id, comment.trim(), target?.commentId.orEmpty(), target?.senderName.orEmpty()); comment = ""; replyingToComment=null } }) { Icon(Icons.Default.Send, "Send") }
+                    FilledIconButton(onClick = { if (comment.isNotBlank()) { val target=replyingToComment; val sent=comment.trim(); comment = ""; replyingToComment=null; viewModel.commentOnPost(post.id, sent, target?.commentId.orEmpty(), target?.senderName.orEmpty()) { comment = sent; Toast.makeText(context, "Comment হয়নি — আবার পাঠান", Toast.LENGTH_SHORT).show() } } }) { Icon(Icons.Default.Send, "Send") }
                 }
             }
         }
@@ -4930,13 +4872,13 @@ private fun ReelSideAction(
         }
     }
     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(0.dp)) {
-        IconButton(onClick = onClick, modifier = Modifier.size(44.dp)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
             Icon(
-                icon, label, tint = tint,
+                icon, "$label action", tint = tint,
                 modifier = Modifier.size(24.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value }
             )
         }
-        Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

@@ -4982,12 +4982,13 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: (R2MediaResult) -> Unit,
         onFailure: (String) -> Unit
     ) {
-        val uploadKind = when (kind) { "reel" -> "reel"; "thumbnail" -> "thumbnail"; "update" -> "update"; else -> "post" }
+        val uploadKind = when (kind) { "reel" -> "reel"; "thumbnail" -> "thumbnail"; "update" -> "update"; "agent-voice" -> "agent-voice"; else -> "post" }
         if (_storageRoutingConfig.value.provider.equals("supabase", true)) {
             val bucket = when (uploadKind) {
                 "reel" -> "reels"
                 "thumbnail" -> "thumbnails"
                 "update" -> "updates"
+                "agent-voice" -> "agent-voice"
                 else -> "posts"
             }
             val fileName = "${uploadKind}_${System.currentTimeMillis()}_${UUID.randomUUID()}.$extension"
@@ -6628,27 +6629,26 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }.addOnFailureListener { Log.e("POST_DELETE", "Could not load post metadata: ${it.message}") }
     }
 
-    fun reactToPost(postId: String, reactionType: String) {
-        val user = getCurrentUserOrFallback() ?: return
-        val postRef = FirebaseFirestore.getInstance().collection("posts").document(postId)
-        postRef.get().addOnSuccessListener { doc ->
-            if (doc.exists()) {
-                val currentReactions = (doc.get("reactions") as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value.toString() }?.toMutableMap() ?: mutableMapOf()
-                if (currentReactions[user.uid] == reactionType) {
-                    currentReactions.remove(user.uid)
-                } else {
-                    currentReactions[user.uid] = reactionType
-                }
-                postRef.update("reactions", currentReactions).addOnSuccessListener {
-                    if (currentReactions[user.uid] == reactionType) {
-                        createActivityNotification(
-                            doc.getString("senderId") ?: "", "post_reaction", postId,
-                            "reacted $reactionType to your post"
-                        )
-                    }
-                }
-            }
-        }
+    fun reactToPost(postId: String, reactionType: String, onFailure: (() -> Unit)? = null) {
+        val user = getCurrentUserOrFallback() ?: run { onFailure?.invoke(); return }
+        val db = FirebaseFirestore.getInstance()
+        val postRef = db.collection("posts").document(postId)
+        var added = false
+        var senderId = ""
+        db.runTransaction { tx ->
+            val doc = tx.get(postRef)
+            if (!doc.exists()) return@runTransaction false
+            senderId = doc.getString("senderId") ?: ""
+            val reactions = (doc.get("reactions") as? Map<*, *>)?.entries
+                ?.associate { it.key.toString() to it.value.toString() }?.toMutableMap() ?: mutableMapOf()
+            if (reactions[user.uid] == reactionType) { reactions.remove(user.uid); added = false }
+            else { reactions[user.uid] = reactionType; added = true }
+            tx.update(postRef, "reactions", reactions)
+            true
+        }.addOnSuccessListener { ok ->
+            if (ok == true && added) createActivityNotification(senderId, "post_reaction", postId, "reacted $reactionType to your post")
+            if (ok != true) onFailure?.invoke()
+        }.addOnFailureListener { onFailure?.invoke() }
     }
 
     fun reactToPostMedia(postId: String, mediaKey: String, reactionType: String = "❤️") {
@@ -6667,35 +6667,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun commentOnPost(postId: String, text: String, replyToId: String = "", replyToName: String = "") {
-        val user = getCurrentUserOrFallback() ?: return
+    fun commentOnPost(postId: String, text: String, replyToId: String = "", replyToName: String = "", onFailure: (() -> Unit)? = null) {
+        val user = getCurrentUserOrFallback() ?: run { onFailure?.invoke(); return }
         val comment = PostComment(
             commentId = UUID.randomUUID().toString(), senderId = user.uid, senderName = user.name,
             text = text, timestamp = System.currentTimeMillis(), replyToId = replyToId, replyToName = replyToName
         )
-        val postRef = FirebaseFirestore.getInstance().collection("posts").document(postId)
-        postRef.get().addOnSuccessListener { doc ->
-            if (doc.exists()) {
-                val commentsList = (doc.get("comments") as? List<*>)?.mapNotNull { item ->
-                    val map = item as? Map<*, *> ?: return@mapNotNull null
-                    PostComment(
-                        commentId = map["commentId"] as? String ?: "", senderId = map["senderId"] as? String ?: "",
-                        senderName = map["senderName"] as? String ?: "", text = map["text"] as? String ?: "",
-                        timestamp = (map["timestamp"] as? Long) ?: 0L,
-                        reactions = (map["reactions"] as? Map<*, *>)?.map { it.key.toString() to it.value.toString() }?.toMap() ?: emptyMap(),
-                        replyToId = map["replyToId"] as? String ?: "", replyToName = map["replyToName"] as? String ?: ""
-                    )
-                }?.toMutableList() ?: mutableListOf()
-
-                commentsList.add(comment)
-                postRef.update("comments", commentsList).addOnSuccessListener {
-                    createActivityNotification(
-                        doc.getString("senderId") ?: "", "post_comment", postId,
-                        "commented on your post"
-                    )
-                }
-            }
-        }
+        val db = FirebaseFirestore.getInstance()
+        val postRef = db.collection("posts").document(postId)
+        var senderId = ""
+        db.runTransaction { tx ->
+            val doc = tx.get(postRef)
+            if (!doc.exists()) return@runTransaction false
+            senderId = doc.getString("senderId") ?: ""
+            val comments = (doc.get("comments") as? List<*>)?.mapNotNull { item ->
+                (item as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }?.toMutableMap()
+            }?.toMutableList() ?: mutableListOf()
+            comments.add(hashMapOf<String, Any>(
+                "commentId" to comment.commentId, "senderId" to comment.senderId,
+                "senderName" to comment.senderName, "text" to comment.text,
+                "timestamp" to comment.timestamp, "reactions" to emptyMap<String, String>(),
+                "replyToId" to comment.replyToId, "replyToName" to comment.replyToName
+            ))
+            tx.update(postRef, "comments", comments)
+            true
+        }.addOnSuccessListener { ok ->
+            if (ok == true) createActivityNotification(senderId, "post_comment", postId, "commented on your post")
+            else onFailure?.invoke()
+        }.addOnFailureListener { onFailure?.invoke() }
     }
 
     fun reactToPostComment(postId: String, commentId: String, reaction: String = "❤️") {

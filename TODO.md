@@ -4,6 +4,17 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AK. Version 7.1.0 — comment/like fix, top ⋮, download fix, design polish, AI voice (2026-12-15)
+
+Worker API 63. Rakib report: comment box click does nothing, download not working, ⋮ to top, overnight design, AI call if possible.
+
+- **Root cause:** TikTok/YouTube embeds render NO like/comment rail (controls=1 = playback only); v6.9 hiding Convo rail left embeds with no like/comment entry at all. Fix: Convo rail (like+count/comment+count/share, native +download) on every reel; gesture overlay left 45% clear of top/bottom provider zones; local-fallback embed URLs controls 0→1; provider title/logo links open real app/browser (onCreateWindow + main-frame hand-off); thumbnail overlay stops eating touches after grace; react/comment transactional with failure rollback/restore.
+- **⋮ top:** one menu top-right below capsule (Save, Download or honest embed reason→Save, Open original, Share/Copy Convo link, Mute, Offline, Search, Not interested, Report); bottom/side ⋮ removed.
+- **Download:** pack refill no longer clobbers manual download (merge candidates, APPEND, syncRefill downloading+10min guard, downloadOne no longer enables pack), limit/2GB pre-check honest toast, 60s read timeout, ftyp validation (error pages rejected), failed candidates kept + WorkManager retry/backoff, finished file copied to Gallery Movies/Convo (API 29+). Embed download still legally excluded.
+- **Design polish:** labelSmall 12sp; reduce-motion truly stops ambient infinite animations (audio EQ/disc, settings hero, liquid/nova helpers); EQ graphicsLayer scaleY; audio row declutter + 48dp targets; settings hero scrim; drawer duplicate search removed + 48dp CTA/chips; reels rail/capsule 44-48dp + 12sp labels; empty states centred with actions (offline/search/audio).
+- **AI voice:** POST /agent/voice (URL or base64 ≤2MiB, magic-byte sniff, SSRF guard, R2 agent-voice/ re-host, 50/day, audit without audio), GET /agent/messages voice fields + since/limit, admin thread live listener + voice bubble + mic voice reply (R2 kind agent-voice), prompt curl examples. Live realtime voice via curl still impossible — voice notes are the closest real path.
+- 📱 Phone retest: embed like/comment tap, TikTok controls tap, top ⋮, native download → Gallery, offline pack, agent voice → admin reply → agent poll.
+
 ## AJ. Version 7.0.0 — Audio Library (2026-12-15)
 
 - Sources: +Internet Archive (CC-licensed audio, downloads-sorted) +Wikimedia Commons (free audio) keyless; existing Audius/Openverse/Radio Browser full/open, iTunes/Deezer 30s previews, Jamendo/Freesound when admin adds keys in Admin audio panel. Library default ON, iTunes country BD with IN/US fallback (BD storefront returns no songs).

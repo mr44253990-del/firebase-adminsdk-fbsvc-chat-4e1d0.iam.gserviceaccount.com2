@@ -19,6 +19,12 @@
       "Expiration": { "Days": 10 }
     },
     {
+      "ID": "Agent voice kept - no expiry",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "agent-voice/" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 }
+    },
+    {
       "ID": "Abort incomplete uploads",
       "Status": "Enabled",
       "Filter": { "Prefix": "" },

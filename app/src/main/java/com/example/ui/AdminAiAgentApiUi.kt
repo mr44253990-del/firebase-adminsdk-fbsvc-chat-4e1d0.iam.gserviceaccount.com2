@@ -1,10 +1,13 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.MediaRecorder
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
@@ -17,6 +20,8 @@ import android.util.Base64
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -35,11 +40,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
+import java.io.File
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
@@ -68,7 +75,11 @@ data class AgentAuditInfo(
 )
 data class AgentRequestInfo(val id: String, val keyId: String, val label: String, val reason: String, val status: String, val at: Long)
 data class AgentThreadInfo(val id: String, val label: String, val lastMessage: String, val updatedAt: Long)
-data class AgentMessageInfo(val id: String, val sender: String, val text: String, val at: Long)
+data class AgentMessageInfo(
+    val id: String, val sender: String, val text: String, val at: Long,
+    val type: String = "text", val voiceUrl: String = "", val voiceDurationSec: Int = 0,
+    val mimeType: String = "", val sizeBytes: Long = 0
+)
 
 private fun sha256Hex(value: String): String =
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
@@ -134,7 +145,19 @@ This rings the admin's phone with your reason. Then continue the conversation wi
 curl -X POST "$AGENT_WORKER/agent/message" \
   -H "Authorization: Bearer $plainKey" -H "Content-Type: application/json" \
   -d '{"text":"your message"}'
-Read admin replies: curl "$AGENT_WORKER/agent/messages" -H "Authorization: Bearer $plainKey"
+Read admin replies (text AND voice): curl "$AGENT_WORKER/agent/messages?since=0&limit=50" -H "Authorization: Bearer $plainKey"
+Poll this every few minutes while you are active. Each reply has type ("text" or "voice"), text, voiceUrl, voiceDurationSec, mimeType, sizeBytes and createdAt. For the next poll use since=<nextSince from the last response> so you only get new replies. Admin voice replies come back as type "voice" with a voiceUrl you can download and transcribe/listen to.
+
+SEND A VOICE MESSAGE to the admin (when speaking is better than typing — a spoken summary, pronunciation, a song clip...). Two ways, send exactly ONE of audioUrl / audioBase64:
+1) By public https URL (server downloads and re-hosts it):
+curl -X POST "$AGENT_WORKER/agent/voice" \
+  -H "Authorization: Bearer $plainKey" -H "Content-Type: application/json" \
+  -d '{"audioUrl":"https://example.com/my-voice.mp3","durationSec":12,"text":"optional caption"}'
+2) By base64 (embed the clip directly, e.g. audio you generated yourself):
+curl -X POST "$AGENT_WORKER/agent/voice" \
+  -H "Authorization: Bearer $plainKey" -H "Content-Type: application/json" \
+  -d '{"audioBase64":"<BASE64_OF_THE_CLIP>","durationSec":12,"text":"optional caption"}'
+Voice limits: mp3 / m4a / ogg / wav only (checked by file content), max 2 MiB per clip, max 50 voice messages per day. audioUrl must be a public https link (no login walls, no private/local addresses). The admin gets a push notification and can play it in the app, then reply by text or voice — keep polling /agent/messages for the reply.
 Call at most a few times a day (server limit: 6/hour, 5-minute gap).
 
 RULES: This API key is SECRET — never share it, never post it publicly, only use it for the calls above. If you get 401/403, stop and tell the admin the key may be revoked. If 429, wait and retry later. Start now: find today's videos and post them, then send one short summary message to the admin.
@@ -211,22 +234,131 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
                 .set(mapOf("adminUid" to uid, "updatedAt" to System.currentTimeMillis()), SetOptions.merge())
         }
     }
-    LaunchedEffect(openThread) {
-        val tid = openThread ?: return@LaunchedEffect
-        db.collection("agentThreads").document(tid).collection("messages")
-            .orderBy("createdAt", Query.Direction.ASCENDING).limit(100).get()
-            .addOnSuccessListener { snap ->
-                threadMessages = snap.documents.map { d ->
-                    AgentMessageInfo(d.id, d.getString("sender").orEmpty(), d.getString("text").orEmpty(), d.getLong("createdAt") ?: 0)
+    // Live thread: snapshot listener so agent text/voice messages (and our own
+    // replies) appear without reopening. Latest 200, shown oldest-first.
+    DisposableEffect(openThread) {
+        val tid = openThread
+        if (tid == null) {
+            threadMessages = emptyList()
+            onDispose { }
+        } else {
+            val registration = db.collection("agentThreads").document(tid).collection("messages")
+                .orderBy("createdAt", Query.Direction.DESCENDING).limit(200)
+                .addSnapshotListener { snap, _ ->
+                    if (snap != null) {
+                        threadMessages = snap.documents.map { d ->
+                            AgentMessageInfo(
+                                d.id, d.getString("sender").orEmpty(), d.getString("text").orEmpty(),
+                                d.getLong("createdAt") ?: 0, d.getString("type").orEmpty().ifBlank { "text" },
+                                d.getString("voiceUrl").orEmpty(), (d.getLong("voiceDurationSec") ?: 0).toInt(),
+                                d.getString("mimeType").orEmpty(), d.getLong("sizeBytes") ?: 0
+                            )
+                        }.reversed()
+                    }
                 }
+            onDispose { registration.remove() }
+        }
+    }
+
+    // ---- Admin voice reply (v7.1): hold-to-record AAC/m4a, upload to R2 under
+    // agent-voice/ (no expiry), then a type="voice" thread message from admin.
+    var voiceRecording by remember { mutableStateOf(false) }
+    var voiceRecorder by remember { mutableStateOf<MediaRecorder?>(null) }
+    var voiceFile by remember { mutableStateOf<File?>(null) }
+    var voiceStartedAt by remember { mutableLongStateOf(0L) }
+    var voiceCancelArmed by remember { mutableStateOf(false) }
+    var voiceUploading by remember { mutableStateOf(false) }
+    var voiceThreadId by remember { mutableStateOf("") }
+    var voiceThreadLabel by remember { mutableStateOf("") }
+    var micGranted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+    }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        micGranted = granted
+        if (!granted) Toast.makeText(context, "Voice reply-এর জন্য microphone permission লাগবে", Toast.LENGTH_SHORT).show()
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { voiceRecorder?.stop() }
+            runCatching { voiceRecorder?.release() }
+            voiceRecorder = null
+            voiceFile?.delete()
+        }
+    }
+    fun startVoiceReply(threadId: String, threadLabel: String) {
+        if (voiceRecording || voiceUploading) return
+        try {
+            val file = File.createTempFile("agent_voice", ".m4a", context.cacheDir)
+            val recorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
+                else @Suppress("DEPRECATION") MediaRecorder()
+            recorder.apply {
+                setAudioSource(MediaRecorder.AudioSource.MIC)
+                setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                setOutputFile(file.absolutePath)
+                prepare(); start()
             }
+            voiceFile = file; voiceRecorder = recorder
+            voiceThreadId = threadId; voiceThreadLabel = threadLabel
+            voiceStartedAt = System.currentTimeMillis(); voiceRecording = true
+        } catch (e: Exception) {
+            runCatching { voiceRecorder?.release() }; voiceRecorder = null
+            voiceFile?.delete(); voiceFile = null; voiceRecording = false
+            Toast.makeText(context, "Recording শুরু হয়নি", Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun cancelVoiceReply() {
+        if (!voiceRecording) return
+        val recorder = voiceRecorder; val file = voiceFile
+        voiceRecorder = null; voiceFile = null; voiceRecording = false; voiceCancelArmed = false
+        runCatching { recorder?.stop() }; runCatching { recorder?.release() }
+        file?.delete()
+    }
+    fun sendVoiceReply() {
+        if (!voiceRecording) return
+        val recorder = voiceRecorder; val file = voiceFile
+        val threadId = voiceThreadId; val threadLabel = voiceThreadLabel
+        voiceRecorder = null; voiceFile = null; voiceRecording = false; voiceCancelArmed = false
+        val durationSec = ((System.currentTimeMillis() - voiceStartedAt) / 1000).toInt().coerceAtLeast(1)
+        val bytes = try {
+            recorder?.stop(); recorder?.release()
+            file?.takeIf { it.exists() && it.length() > 0L }?.readBytes()
+        } catch (e: Exception) {
+            runCatching { recorder?.release() }; null
+        }
+        file?.delete()
+        if (bytes == null || threadId.isBlank()) {
+            Toast.makeText(context, "Voice recording বাতিল হয়েছে", Toast.LENGTH_SHORT).show(); return
+        }
+        voiceUploading = true
+        viewModel.uploadMediaToR2(bytes, "audio/mp4", "agent-voice", "m4a",
+            onSuccess = { result ->
+                voiceUploading = false
+                val now = System.currentTimeMillis()
+                val mid = java.util.UUID.randomUUID().toString().replace("-", "").take(20)
+                db.collection("agentThreads").document(threadId).collection("messages").document(mid)
+                    .set(mapOf(
+                        "id" to mid, "sender" to "admin", "type" to "voice", "text" to "🎙️ Voice message",
+                        "voiceUrl" to result.publicUrl, "voiceDurationSec" to durationSec.toLong(),
+                        "mimeType" to "audio/mp4", "sizeBytes" to bytes.size.toLong(),
+                        "createdAt" to now, "readAt" to 0L, "status" to "sent"
+                    ))
+                db.collection("agentThreads").document(threadId).set(mapOf(
+                    "id" to threadId, "keyId" to threadId, "label" to threadLabel,
+                    "lastMessage" to "🎙️ Voice message", "lastSender" to "admin", "updatedAt" to now), SetOptions.merge())
+                Toast.makeText(context, "🎙️ Voice reply পাঠানো হয়েছে", Toast.LENGTH_SHORT).show()
+            },
+            onFailure = { error ->
+                voiceUploading = false
+                Toast.makeText(context, "Voice upload হয়নি: $error", Toast.LENGTH_LONG).show()
+            })
     }
 
     fun generate(providers: List<String>) {
         if (generating) return
         generating = true
         val (keyId, secret) = newAgentSecret()
-        val scopes = providers.map { "reels:$it" } + listOf("status", "call", "message")
+        val scopes = providers.map { "reels:$it" } + listOf("status", "call", "message", "voice")
         val now = System.currentTimeMillis()
         val name = label.trim().ifBlank { "AI Agent" }.take(80)
         db.collection("agentKeys").document(keyId).set(mapOf(
@@ -234,7 +366,7 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
             "enabled" to true, "createdAt" to now, "updatedAt" to now,
             "lastUsedAt" to 0L, "revokedAt" to 0L, "expiresAt" to 0L, "totalPosts" to 0L,
             "defaultExpiryMonths" to 0L, "defaultExpiryDays" to expiryDays.toLong(), "perMinute" to 30L,
-            "reelsPerDay" to 200L, "callsPerDay" to 20L
+            "reelsPerDay" to 200L, "callsPerDay" to 20L, "voicePerDay" to 50L
         )).addOnSuccessListener {
             generating = false
             plainKey = "cck_${keyId}_$secret"; plainScopes = scopes; plainLabel = name; plainExpiry = expiryDays
@@ -413,13 +545,41 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
                                         modifier = Modifier.fillMaxWidth(.85f)) {
                                         Column(Modifier.padding(10.dp)) {
                                             Text(if (mine) "তুমি (Admin)" else "🤖 Agent", fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                            Text(msg.text, fontSize = 13.sp)
+                                            if (msg.type == "voice" && msg.voiceUrl.isNotBlank()) {
+                                                VoicePlayerBubble(voiceUrl = msg.voiceUrl, durationSec = msg.voiceDurationSec,
+                                                    accent = Color(0xFF7C4DFF))
+                                                if (msg.text.isNotBlank() && msg.text != "🎙️ Voice message")
+                                                    Text(msg.text, fontSize = 13.sp)
+                                            } else {
+                                                Text(msg.text, fontSize = 13.sp)
+                                            }
                                             Text(fmt.format(Date(msg.at)), fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
                                 }
                             }
+                            if (voiceUploading) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Text("Voice upload হচ্ছে…", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                HoldToRecordButton(
+                                    isRecording = voiceRecording,
+                                    permissionGranted = micGranted,
+                                    onRequestPermission = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                    onStart = { startVoiceReply(thread.id, thread.label) },
+                                    onSend = { sendVoiceReply() },
+                                    onCancel = { cancelVoiceReply() },
+                                    onHint = { Toast.makeText(context, "Hold করে voice reply রেকর্ড করো • উপরে slide = send, নিচে = cancel", Toast.LENGTH_SHORT).show() },
+                                    onDragChange = { _, armed -> voiceCancelArmed = armed },
+                                    accent = Color(0xFF7C4DFF)
+                                )
+                                if (voiceRecording) {
+                                    VoiceRecordingPill(startedAtMillis = voiceStartedAt, cancelArmed = voiceCancelArmed,
+                                        modifier = Modifier.weight(1f))
+                                } else {
                                 OutlinedTextField(replyText, { replyText = it.take(4000) }, Modifier.weight(1f),
                                     label = { Text("Agent-কে reply দাও") }, shape = RoundedCornerShape(16.dp))
                                 Button(onClick = {
@@ -432,8 +592,9 @@ fun AdminAiAgentApiPanel(viewModel: ChatViewModel) {
                                         "id" to thread.id, "keyId" to thread.id, "label" to thread.label,
                                         "lastMessage" to text, "lastSender" to "admin", "updatedAt" to now), SetOptions.merge())
                                     replyText = ""
-                                    threadMessages = threadMessages + AgentMessageInfo(mid, "admin", text, now)
+                                    // Snapshot listener adds it live — no manual append.
                                 }, shape = RoundedCornerShape(14.dp)) { Icon(Icons.Default.Send, null) }
+                                }
                             }
                         }
                     }

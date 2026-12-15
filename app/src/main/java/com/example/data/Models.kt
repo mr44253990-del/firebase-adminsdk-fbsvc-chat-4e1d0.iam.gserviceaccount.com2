@@ -370,14 +370,14 @@ object ReelLinks {
             // (ReelEmbedPlayer.EMBED_ORIGIN); without a Referer/origin YouTube
             // blocks playback with Error 153 "player configuration error".
             "youtube" -> "https://www.youtube-nocookie.com/embed/$videoId" +
-                "?autoplay=1&mute=$mute&playsinline=1&rel=0&enablejsapi=1&loop=1&playlist=$videoId&controls=0&modestbranding=1&iv_load_policy=3&fs=0" +
+                "?autoplay=1&mute=$mute&playsinline=1&rel=0&enablejsapi=1&loop=1&playlist=$videoId&controls=1&modestbranding=1&iv_load_policy=3&fs=0" +
                 "&origin=https%3A%2F%2Fconvo-chat-companion.mr4425390.workers.dev"
             "tiktok" -> "https://www.tiktok.com/player/v1/$videoId" +
-                "?embed_from=oembed&autoplay=1&muted=$mute&controls=0&progress_bar=0&play_button=0" +
-                "&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0&native_context_menu=0"
+                "?embed_from=oembed&autoplay=1&muted=$mute&controls=1&progress_bar=1&play_button=1" +
+                "&volume_control=1&fullscreen_button=0&timestamp=0&description=1&music_info=1&rel=0&native_context_menu=0"
             // api=1 / api=postMessage opt in to the player postMessage API so
             // the embed page can report ready/playing/error to the app bridge.
-            "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1&api=1&controls=0&title=0&byline=0&portrait=0&dnt=1"
+            "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1&api=1&controls=1&title=0&byline=0&portrait=0&dnt=1"
             "dailymotion" -> "https://www.dailymotion.com/embed/video/$videoId?autoplay=1&mute=$mute&playsinline=1&api=postMessage&queue-enable=false&sharing-enable=false"
             else -> ""
         }

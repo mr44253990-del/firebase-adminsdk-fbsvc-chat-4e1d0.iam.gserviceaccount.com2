@@ -170,13 +170,14 @@ object OfflineReels {
         val reason = downloadBlockReason(post)
         if (reason.isNotBlank()) return reason
         if (isDownloaded(context, post.id)) return "ইতিমধ্যে download করা আছে • Already downloaded"
+        if (load(context).size >= limit(context)) return "Offline limit পূর্ণ (${limit(context)}) — Offline videos থেকে limit বাড়ান বা পুরোনো মুছুন।"
+        if (totalBytes(context) >= MAX_TOTAL_BYTES) return "Storage limit (2 GB) শেষ — Offline videos থেকে কিছু মুছুন।"
         val merged = (readCandidates(context).filter { it.optString("id") != post.id } + JSONObject()
             .put("id", post.id).put("title", post.title.ifBlank { post.text }.take(200))
             .put("creator", post.senderName).put("thumbnailUrl", post.thumbnailUrl.ifBlank { post.imageUrl })
             .put("sourceUrl", post.videoUrl))
         val arr = JSONArray(); merged.forEach { arr.put(it) }
         runCatching { candidatesFile(context).writeText(arr.toString()) }
-        prefs(context).edit().putBoolean("ever_enabled", true).apply()
         _progress.value = OfflineProgress(downloading = true, done = load(context).size,
             total = load(context).size + merged.size,
             currentTitle = post.title.ifBlank { post.text }, message = "Downloading…")
@@ -184,6 +185,7 @@ object OfflineReels {
             WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<OfflineReelsWorker>()
                 .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, java.util.concurrent.TimeUnit.SECONDS)
                 .build()
         )
         return "Download শুরু হয়েছে • Offline videos-এ পাবেন"
@@ -212,6 +214,11 @@ object OfflineReels {
             return
         }
         val arr = JSONArray()
+        // Merge with anything already queued (e.g. a manual download) so a
+        // pack refill can never clobber an in-flight single download.
+        val queuedIds = candidates.map { it.id }.toSet()
+        readCandidates(context).filter { it.optString("id") !in queuedIds && it.optString("id") !in have }
+            .forEach { arr.put(it) }
         candidates.forEach { post ->
             arr.put(JSONObject()
                 .put("id", post.id).put("title", post.title.ifBlank { post.text }.take(200))
@@ -228,8 +235,8 @@ object OfflineReels {
             .setRequiredNetworkType(if (wifiOnly(context)) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
-            WORK_NAME, ExistingWorkPolicy.REPLACE,
-            OneTimeWorkRequestBuilder<OfflineReelsWorker>().setConstraints(constraints).build()
+            WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
+            OneTimeWorkRequestBuilder<OfflineReelsWorker>().setConstraints(constraints).setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 30, java.util.concurrent.TimeUnit.SECONDS).build()
         )
     }
 
@@ -262,6 +269,10 @@ object OfflineReels {
     /** Back online: drop watched offline copies and refill with fresh native reels. */
     fun syncRefill(context: Context, posts: List<Post>) {
         if (!everEnabled(context) || !autoRefill(context) || !isOnline(context)) return
+        if (_progress.value.downloading) return
+        val now = System.currentTimeMillis()
+        if (now - prefs(context).getLong("last_refill", 0L) < 10 * 60 * 1000L) return
+        prefs(context).edit().putLong("last_refill", now).apply()
         val list = load(context)
         val kept = list.filter { !it.seenOffline }
         if (kept.size != list.size) {
@@ -289,9 +300,13 @@ class OfflineReelsWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val context = applicationContext
         val candidates = OfflineReels.readCandidates(context)
-        val client = OkHttpClient()
+        val client = OkHttpClient.Builder()
+            .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
         var done = OfflineReels.load(context).size
         var failedCount = 0
+        val failedCandidates = mutableListOf<org.json.JSONObject>()
         val total = done + candidates.size
         for (candidate in candidates) {
             if (isStopped) return@withContext Result.success()
@@ -308,8 +323,9 @@ class OfflineReelsWorker(
             OfflineReels.setProgress(OfflineProgress(
                 downloading = true, done = done, total = total,
                 currentTitle = candidate.optString("title"), message = "Downloading…"))
-            val target = File(OfflineReels.dir(context), "$id.mp4")
-            val part = File(OfflineReels.dir(context), "$id.part")
+            val safeId = id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val target = File(OfflineReels.dir(context), "$safeId.mp4")
+            val part = File(OfflineReels.dir(context), "$safeId.part")
             var attempt = 0
             var ok = false
             var lastError = ""
@@ -330,6 +346,13 @@ class OfflineReelsWorker(
                         }
                     }
                     if (part.length() < 10_000) error("File too small")
+                    // Reject HTML/XML error pages saved as .mp4: real MP4/MOV
+                    // has an ftyp box at offset 4.
+                    val head = ByteArray(12)
+                    java.io.FileInputStream(part).use { it.read(head) }
+                    val brand = String(head, 4, 4, Charsets.US_ASCII)
+                    if (brand != "ftyp" && brand != "moov" && brand != "mdat" && brand != "free")
+                        error("Not a video file (server returned ${brand.trim()})")
                     if (target.exists()) target.delete()
                     check(part.renameTo(target)) { "Rename failed" }
                     true
@@ -343,6 +366,7 @@ class OfflineReelsWorker(
             }
             if (ok) {
                 done++
+                exportToGallery(context, target, candidate.optString("title"))
                 OfflineReels.addItem(context, OfflineReelItem(
                     id = id, title = candidate.optString("title"),
                     creator = candidate.optString("creator"),
@@ -351,19 +375,45 @@ class OfflineReelsWorker(
                     bytes = target.length(), downloadedAt = System.currentTimeMillis()
                 ))
             }
-            if (!ok) failedCount++
+            if (!ok) { failedCount++; failedCandidates.add(candidate) }
             OfflineReels.setProgress(OfflineProgress(
                 downloading = true, done = done, total = total,
                 currentTitle = candidate.optString("title"),
                 failed = failedCount, lastError = if (ok) "" else lastError,
                 message = if (ok) "Downloading…" else "একটা ভিডিও fail হয়েছে: $lastError"))
         }
-        runCatching { java.io.File(OfflineReels.dir(context), "candidates.json").delete() }
+        // Keep failed candidates so Retry can pick them up; clear on success.
+        runCatching {
+            val f = java.io.File(OfflineReels.dir(context), "candidates.json")
+            if (failedCandidates.isEmpty()) f.delete() else {
+                val arr = JSONArray(); failedCandidates.forEach { arr.put(it) }
+                f.writeText(arr.toString())
+            }
+        }
         OfflineReels.setProgress(OfflineProgress(
             downloading = false, done = OfflineReels.load(context).size,
             total = OfflineReels.limit(context), failed = failedCount,
             message = if (failedCount > 0) "শেষ হয়েছে — $failedCount-টা fail, Retry চাপুন"
                       else "Done • শেষ হয়েছে"))
-        Result.success()
+        if (failedCount > 0 && runAttemptCount < 2) Result.retry() else Result.success()
+    }
+}
+
+/** Copy a finished offline reel into Movies/Convo so Download is visible in Gallery (API 29+, no permission). */
+private fun exportToGallery(context: Context, file: File, title: String) {
+    if (android.os.Build.VERSION.SDK_INT < 29) return
+    runCatching {
+        val values = android.content.ContentValues().apply {
+            put(android.provider.MediaStore.Video.Media.DISPLAY_NAME,
+                "Convo-" + file.nameWithoutExtension + ".mp4")
+            put(android.provider.MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            put(android.provider.MediaStore.Video.Media.RELATIVE_PATH, "Movies/Convo")
+            if (title.isNotBlank()) put(android.provider.MediaStore.Video.Media.TITLE, title)
+        }
+        val uri = context.contentResolver.insert(
+            android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            file.inputStream().use { it.copyTo(out, 64 * 1024) }
+        }
     }
 }

@@ -34,5 +34,5 @@ val Typography = Typography(
     bodySmall = premiumTextStyle(FontWeight.Normal, 12, 18, 0.2f),
     labelLarge = premiumTextStyle(FontWeight.SemiBold, 14, 20, 0.1f),
     labelMedium = premiumTextStyle(FontWeight.SemiBold, 12, 16, 0.3f),
-    labelSmall = premiumTextStyle(FontWeight.Medium, 11, 16, 0.4f)
+    labelSmall = premiumTextStyle(FontWeight.Medium, 12, 16, 0.4f)
 )

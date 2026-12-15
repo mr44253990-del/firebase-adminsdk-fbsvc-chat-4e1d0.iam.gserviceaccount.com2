@@ -608,8 +608,8 @@ fun ReelEmbedWebView(
                         settings.mediaPlaybackRequiresUserGesture = false
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
-                        settings.javaScriptCanOpenWindowsAutomatically = false
-                        settings.setSupportMultipleWindows(false)
+                        settings.javaScriptCanOpenWindowsAutomatically = true
+                        settings.setSupportMultipleWindows(true)
                         settings.setSupportZoom(false)
                         settings.builtInZoomControls = false
                         settings.loadWithOverviewMode = true
@@ -626,7 +626,27 @@ fun ReelEmbedWebView(
                             .replace("; wv", "")
                         CookieManager.getInstance().setAcceptCookie(true)
                         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-                        webChromeClient = WebChromeClient()
+                        webChromeClient = object : WebChromeClient() {
+                            override fun onCreateWindow(
+                                view: WebView, isDialog: Boolean, isUserGesture: Boolean,
+                                resultMsg: android.os.Message?
+                            ): Boolean {
+                                // Provider logo/title/"watch on" links open
+                                // the real app/site where like/comment live.
+                                val target = sourceUrl.ifBlank { view.url.orEmpty() }
+                                if (target.startsWith("https://")) {
+                                    runCatching {
+                                        view.context.startActivity(
+                                            android.content.Intent(
+                                                android.content.Intent.ACTION_VIEW,
+                                                android.net.Uri.parse(target)
+                                            )
+                                        )
+                                    }
+                                }
+                                return true
+                            }
+                        }
                         webViewClient = object : WebViewClient() {
                             override fun onPageStarted(
                                 view: WebView,
@@ -723,9 +743,20 @@ fun ReelEmbedWebView(
                                 val url = request.url.toString()
                                 if (url == "about:blank") return false
                                 if (request.isForMainFrame) {
-                                    // Main frame: only our server page / local
-                                    // wrapper. Everything else is blocked.
-                                    return !ReelEmbedPlayer.isAllowedMainFrameUrl(url)
+                                    if (ReelEmbedPlayer.isAllowedMainFrameUrl(url)) return false
+                                    // Provider navigation (title/logo/watch-on):
+                                    // hand to the real app/browser, never dead.
+                                    if (url.startsWith("https://")) {
+                                        runCatching {
+                                            view.context.startActivity(
+                                                android.content.Intent(
+                                                    android.content.Intent.ACTION_VIEW,
+                                                    android.net.Uri.parse(url)
+                                                )
+                                            )
+                                        }
+                                    }
+                                    return true
                                 }
                                 // Subframes: provider player iframes (and our
                                 // own origin) only.
@@ -808,7 +839,17 @@ fun ReelEmbedWebView(
             )
         }
 
-        val showThumbnail = (loading || failed || (preload && !active)) &&
+        // Once the page finished, a playing-but-unconfirmed embed must stay
+        // touchable: thumbnail becomes visual-only via alpha after grace.
+        var thumbGraceOver by remember(identityKey) { mutableStateOf(false) }
+        LaunchedEffect(loading, identityKey) {
+            if (loading) {
+                thumbGraceOver = false
+                kotlinx.coroutines.delay(6000)
+                thumbGraceOver = true
+            }
+        }
+        val showThumbnail = (failed || (preload && !active) || (loading && !thumbGraceOver)) &&
             thumbnailUrl.isNotBlank()
         if (showThumbnail) {
             AsyncImage(

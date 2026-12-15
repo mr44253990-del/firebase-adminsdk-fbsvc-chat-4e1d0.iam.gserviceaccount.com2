@@ -31,6 +31,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SearchOff
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -60,6 +62,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -179,9 +182,32 @@ fun OfflineVideosScreen(
         }
         Spacer(Modifier.height(12.dp))
         if (items.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("এখনো offline ভিডিও নেই\nDownload চাপলেই background-এ আসবে",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        Modifier.size(72.dp).clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = .55f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.VideoLibrary, null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "এখনো offline ভিডিও নেই",
+                        fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface, textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Download চাপলেই background-এ আসবে",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp, textAlign = TextAlign.Center
+                    )
+                }
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
@@ -270,8 +296,38 @@ fun ReelsSearchScreen(
         )
         Spacer(Modifier.height(8.dp))
         if (results.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("কোনো reel পাওয়া যায়নি\nঅন্য শব্দ দিয়ে চেষ্টা করুন", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        Modifier.size(72.dp).clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .6f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.SearchOff, null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        "কোনো reel পাওয়া যায়নি",
+                        fontWeight = FontWeight.Bold, fontSize = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurface, textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "অন্য শব্দ দিয়ে চেষ্টা করুন",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp, textAlign = TextAlign.Center
+                    )
+                    if (query.isNotBlank()) {
+                        Spacer(Modifier.height(14.dp))
+                        OutlinedButton(onClick = { query = "" }, shape = CircleShape) {
+                            Text("সার্চ মুছুন • Clear search")
+                        }
+                    }
+                }
             }
         } else {
             LazyVerticalGrid(

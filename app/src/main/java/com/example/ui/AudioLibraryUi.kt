@@ -29,11 +29,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -106,14 +108,32 @@ fun enabledAudioSources(config: FlagshipConfig): List<String> = if (!config.audi
     if (config.audioFreesoundEnabled && config.audioFreesoundKey.isNotBlank()) add("freesound")
 }
 
+/** One equaliser bar: full-height layout, scaled in the draw layer only. */
+@Composable
+private fun EqualizerBar(color: Color, scale: Float) {
+    Box(
+        Modifier.width(3.dp).fillMaxHeight()
+            .graphicsLayer { scaleY = scale; transformOrigin = TransformOrigin(.5f, 1f) }
+            .clip(RoundedCornerShape(2.dp)).background(color)
+    )
+}
+
 /** Animated equaliser bars shown while a track is playing. */
 @Composable
 fun EqualizerBars(color: Color, playing: Boolean, modifier: Modifier = Modifier) {
-    val motion = rememberInfiniteTransition(label = "eq")
+    val reduceMotion = rememberReduceMotion()
     Row(modifier.height(18.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.Bottom) {
-        listOf(520, 380, 640, 450).forEach { duration ->
-            val h by motion.animateFloat(.25f, 1f, infiniteRepeatable(tween(duration, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "bar")
-            Box(Modifier.width(3.dp).fillMaxHeight(if (playing) h else .3f).clip(RoundedCornerShape(2.dp)).background(color))
+        if (reduceMotion || !playing) {
+            // Static bars: no infinite transition instantiated under reduce-motion.
+            listOf(.45f, .8f, .55f, .7f).forEach { scale ->
+                EqualizerBar(color, if (playing) scale else .3f)
+            }
+        } else {
+            val motion = rememberInfiniteTransition(label = "eq")
+            listOf(520, 380, 640, 450).forEach { duration ->
+                val h by motion.animateFloat(.25f, 1f, infiniteRepeatable(tween(duration, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "bar")
+                EqualizerBar(color, h)
+            }
         }
     }
 }
@@ -158,7 +178,15 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
     // Search as you type (after a short pause).
     LaunchedEffect(query) { delay(650); if (query.trim() != submitted) submitted = query.trim() }
     DisposableEffect(Unit) { onDispose { AudioStreamPlayer.stop() } }
-    val spin by rememberInfiniteTransition(label = "disc").animateFloat(0f, 360f, infiniteRepeatable(tween(6000, easing = LinearEasing)), label = "spin")
+    // Reduce motion: still disc, no infinite transition instantiated at all.
+    val reduceMotion = rememberReduceMotion()
+    val spin: Float
+    if (reduceMotion) {
+        spin = 0f
+    } else {
+        val spinAnim by rememberInfiniteTransition(label = "disc").animateFloat(0f, 360f, infiniteRepeatable(tween(6000, easing = LinearEasing)), label = "spin")
+        spin = spinAnim
+    }
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxWidth(.95f).fillMaxHeight(.88f), shape = RoundedCornerShape(30.dp), color = MaterialTheme.colorScheme.surface, tonalElevation = 8.dp) {
@@ -184,7 +212,17 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                     }
                 }
                 if (sources.isEmpty()) {
-                    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) { Text("The audio library is turned off by the admin.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(Icons.Default.LibraryMusic, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(48.dp))
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "The audio library is turned off by the admin.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
                     return@Column
                 }
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -193,7 +231,8 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                         Row(
                             Modifier.clip(CircleShape)
                                 .background(if (on) Brush.horizontalGradient(sourceColors(s)) else Brush.horizontalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.colorScheme.surfaceVariant)))
-                                .clickable { if (!on) { AudioStreamPlayer.stop(); results = emptyList(); source = s } }.padding(horizontal = 14.dp, vertical = 9.dp),
+                                .clickable { if (!on) { AudioStreamPlayer.stop(); results = emptyList(); source = s } }
+                                .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 12.dp),
                             horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(sourceIcon(s), null, tint = if (on) Color.White else MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
@@ -211,9 +250,9 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                     shape = CircleShape, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
                 )
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+                    Icon(Icons.Default.Info, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text(licenseNote(source, realSources.size), fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(licenseNote(source, realSources.size), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 // Empty search = discovery: Bangladesh trending header + mood/genre shortcuts.
                 if (query.isBlank() && source != "starred") {
@@ -230,23 +269,32 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                             Row(
                                 Modifier.clip(CircleShape).background(Brush.horizontalGradient(sourceColors(source).map { it.copy(alpha = .16f) }))
                                     .border(1.dp, sourceColors(source).first().copy(alpha = .45f), CircleShape)
-                                    .clickable { query = search; submitted = search }.padding(horizontal = 13.dp, vertical = 8.dp),
+                                    .clickable { query = search; submitted = search }
+                                    .heightIn(min = 44.dp).padding(horizontal = 13.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) { Text(label, fontWeight = FontWeight.Bold, fontSize = 12.5.sp) }
                         }
                     }
                 }
                 when {
-                    busy -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-                    failed -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                    busy -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+                    failed -> Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(if (source == "starred") Icons.Default.StarBorder else Icons.Default.SearchOff, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(48.dp))
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(10.dp))
                             Text(
                                 if (source == "starred") "No starred tracks yet. Tap the ☆ on any track to save it here."
                                 else "Nothing found. Try other words, or check the connection.",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
                             )
+                            if (source == "starred") {
+                                Spacer(Modifier.height(14.dp))
+                                OutlinedButton(onClick = { source = "all" }, shape = CircleShape) { Text("Browse all catalogues") }
+                            } else if (query.isNotBlank()) {
+                                Spacer(Modifier.height(14.dp))
+                                OutlinedButton(onClick = { query = ""; submitted = "" }, shape = CircleShape) { Text("Clear search") }
+                            }
                         }
                     }
                     else -> LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -265,6 +313,11 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                                     if (track.artwork.startsWith("http")) AsyncImage(track.artwork, null, contentScale = ContentScale.Crop, modifier = Modifier.matchParentSize())
                                     if (isPlaying) Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .45f)), contentAlignment = Alignment.Center) {
                                         if (loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White) else EqualizerBars(Color.White, true)
+                                    } else {
+                                        // The whole row toggles preview; this is the play affordance.
+                                        Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = .18f)), contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Default.PlayArrow, "Preview", tint = Color.White, modifier = Modifier.size(24.dp))
+                                        }
                                     }
                                 }
                                 Spacer(Modifier.width(10.dp))
@@ -278,7 +331,7 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                                 IconButton(onClick = {
                                     val nowStarred = StarredAudioStore.toggle(context, track)
                                     Toast.makeText(context, if (nowStarred) "⭐ Starred: ${track.title}" else "Removed from starred", Toast.LENGTH_SHORT).show()
-                                }, modifier = Modifier.size(36.dp)) {
+                                }, modifier = Modifier.size(48.dp)) {
                                     Icon(
                                         if (isStarred) Icons.Default.Star else Icons.Default.StarBorder,
                                         if (isStarred) "Unstar" else "Star this track",
@@ -286,9 +339,9 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                                         modifier = Modifier.size(22.dp)
                                     )
                                 }
-                                IconButton(onClick = { AudioStreamPlayer.toggle(track.url) }) { Icon(if (isPlaying) Icons.Default.PauseCircle else Icons.Default.PlayCircle, if (isPlaying) "Stop" else "Preview", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(30.dp)) }
                                 Button(
                                     onClick = { AudioStreamPlayer.stop(); onPick(track); Toast.makeText(context, "Added: ${track.title}", Toast.LENGTH_SHORT).show(); onDismiss() },
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp), shape = CircleShape
                                 ) { Text("Use", fontWeight = FontWeight.Bold) }
                             }
@@ -306,7 +359,15 @@ fun AudioTrackChip(title: String, artist: String, artwork: String, url: String, 
     val playing by AudioStreamPlayer.playingUrl.collectAsState()
     val loading by AudioStreamPlayer.loading.collectAsState()
     val isPlaying = playing == url
-    val spin by rememberInfiniteTransition(label = "chip_disc").animateFloat(0f, 360f, infiniteRepeatable(tween(5000, easing = LinearEasing)), label = "spin")
+    // Reduce motion: still disc, no infinite transition instantiated at all.
+    val reduceMotion = rememberReduceMotion()
+    val spin: Float
+    if (reduceMotion) {
+        spin = 0f
+    } else {
+        val spinAnim by rememberInfiniteTransition(label = "chip_disc").animateFloat(0f, 360f, infiniteRepeatable(tween(5000, easing = LinearEasing)), label = "spin")
+        spin = spinAnim
+    }
     val ink = if (light) Color.White else MaterialTheme.colorScheme.onSurface
     Row(
         modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
