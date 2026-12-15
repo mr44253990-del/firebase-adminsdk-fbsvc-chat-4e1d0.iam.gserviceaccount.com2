@@ -3983,33 +3983,46 @@ fun ReelsFeedScreen(
     // v6.6: random order, no repeats. Seen ids live on the phone; when every
     // reel has been seen the pool reshuffles. Expired reels never show.
     // Offline (or no online reels): the downloaded native pack plays instead.
+    // STABLE ORDER (v6.8): the feed order is frozen for the session. Before,
+    // every posts update (like/comment/view) recomputed the shuffle and the
+    // seen-filter dropped the current reel, so tapping Like visibly jumped
+    // to a different video. Now existing order never changes; new reels are
+    // appended at the end, hidden/expired ones removed in place.
     val sessionSeed = remember { System.currentTimeMillis() }
-    val reels = remember(posts, hiddenReelIds, offlineItems, online, offlineStartId, searchAnchorId) {
-        val now = System.currentTimeMillis()
-        val onlineReels = posts.filter {
-            (it.videoUrl.isNotBlank() || it.isEmbedReel || it.thumbnailUrl.isNotBlank()) &&
-                (it.isReel || it.r2ObjectKeys.isNotEmpty()) && it.id !in hiddenReelIds &&
-                (it.expiresAt <= 0L || it.expiresAt > now)
-        }
-        val useOffline = (!online || onlineReels.isEmpty() || offlineStartId != null) && offlineItems.isNotEmpty()
-        if (useOffline) {
-            val offlinePosts = offlineItems.map { it.toPost() }.filter { it.id !in hiddenReelIds }
+    var stableReelIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var stableOffline by remember { mutableStateOf<Boolean?>(null) }
+    val nowMs = System.currentTimeMillis()
+    val onlineReels = posts.filter {
+        (it.videoUrl.isNotBlank() || it.isEmbedReel || it.thumbnailUrl.isNotBlank()) &&
+            (it.isReel || it.r2ObjectKeys.isNotEmpty()) && it.id !in hiddenReelIds &&
+            (it.expiresAt <= 0L || it.expiresAt > nowMs)
+    }
+    val useOffline = (!online || onlineReels.isEmpty() || offlineStartId != null) && offlineItems.isNotEmpty()
+    val poolPosts = if (useOffline) offlineItems.map { it.toPost() }.filter { it.id !in hiddenReelIds } else onlineReels
+    LaunchedEffect(useOffline, poolPosts.map { it.id }, hiddenReelIds, searchAnchorId, offlineStartId) {
+        val poolIds = poolPosts.map { it.id }
+        if (stableOffline != useOffline || stableReelIds.isEmpty()) {
             val seen = ReelSeenStore.seenIds(context)
-            val unseen = offlinePosts.filter { it.id !in seen }
-            val pool = if (unseen.isEmpty()) offlinePosts else unseen
-            pool.shuffled(kotlin.random.Random(sessionSeed))
+            val unseen = poolPosts.filter { it.id !in seen }
+            val base = (if (unseen.isEmpty()) poolPosts else unseen)
+                .shuffled(kotlin.random.Random(sessionSeed)).map { it.id }
+            val anchor = searchAnchorId ?: offlineStartId ?: initialPostId
+            stableReelIds = if (anchor != null && anchor in poolIds)
+                listOf(anchor) + base.filter { it != anchor } else base
+            stableOffline = useOffline
         } else {
-            val seen = ReelSeenStore.seenIds(context)
-            val unseen = onlineReels.filter { it.id !in seen }
-            val pool = if (unseen.isEmpty() && onlineReels.isNotEmpty()) {
-                ReelSeenStore.clear(context)
-                onlineReels
-            } else unseen
-            // A deep-linked / searched reel always comes first.
-            val shuffled = pool.shuffled(kotlin.random.Random(sessionSeed))
-            val first = onlineReels.firstOrNull { it.id == (searchAnchorId ?: initialPostId) }
-            if (first != null) listOf(first) + shuffled.filter { it.id != first.id } else shuffled
+            val kept = stableReelIds.filter { it in poolIds }
+            val fresh = poolIds.filter { it !in kept }
+                .shuffled(kotlin.random.Random(sessionSeed + kept.size))
+            val anchor = searchAnchorId ?: offlineStartId
+            stableReelIds = if (anchor != null && anchor in poolIds && kept.firstOrNull() != anchor)
+                listOf(anchor) + (kept + fresh).filter { it != anchor }
+            else kept + fresh
         }
+    }
+    val reels = remember(stableReelIds, poolPosts) {
+        val byId = poolPosts.associateBy { it.id }
+        stableReelIds.mapNotNull { byId[it] }.ifEmpty { poolPosts }
     }
     if (showOffline) {
         OfflineVideosScreen(
@@ -4068,7 +4081,7 @@ fun ReelsFeedScreen(
         base + reels.indexOfFirst { it.id == anchorId }.coerceAtLeast(0)
     }
     val pager = rememberPagerState(initialPage = startPage, pageCount = { Int.MAX_VALUE })
-    LaunchedEffect(anchorId, reels.map { it.id }) {
+    LaunchedEffect(anchorId) {
         if (anchorId != null && reels.any { it.id == anchorId }) {
             runCatching { pager.scrollToPage(startPage) }
         }
@@ -4379,6 +4392,10 @@ private fun ImmersiveVideoPage(
                     deepLink
                 ).filter { it.isNotBlank() }.distinct().joinToString("\n")
                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
+            }
+            ReelSideAction(Icons.Default.Download, "Download") {
+                val msg = com.example.data.OfflineReels.downloadOne(context, post)
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
             Box {
                 ReelSideAction(Icons.Default.MoreVert, "More") { showOverflow = true }

@@ -67,7 +67,9 @@ data class OfflineProgress(
     val done: Int = 0,
     val total: Int = 0,
     val currentTitle: String = "",
-    val message: String = ""
+    val message: String = "",
+    val failed: Int = 0,
+    val lastError: String = ""
 )
 
 /**
@@ -146,8 +148,46 @@ object OfflineReels {
 
     /** Native reels only: has its own video file and is not an imported embed. */
     fun isDownloadable(post: Post): Boolean =
-        post.isReel && post.videoUrl.startsWith("https://") && post.provider.isBlank() &&
+        (post.isReel || post.r2ObjectKeys.isNotEmpty()) &&
+            post.videoUrl.startsWith("https://") &&
+            post.provider.lowercase() !in setOf("tiktok", "youtube", "vimeo", "dailymotion") &&
             !post.isEmbedReel && (post.expiresAt <= 0L || post.expiresAt > System.currentTimeMillis())
+
+    /** Why a reel cannot be downloaded, in plain words (empty = it can). */
+    fun downloadBlockReason(post: Post): String = when {
+        post.isEmbedReel || post.provider.lowercase() in setOf("tiktok", "youtube", "vimeo", "dailymotion") ->
+            "${post.providerName.ifBlank { "TikTok/YouTube" }} ভিডিও তাদের নিয়মে download করা যায় না — শুধু Convo-র নিজের reel download হবে।"
+        post.videoUrl.isBlank() -> "এই reel-এর ভিডিও ফাইল নেই, download হবে না।"
+        !post.videoUrl.startsWith("https://") -> "এটা ইতিমধ্যে ফোনেই আছে (offline)।"
+        post.expiresAt in 1..System.currentTimeMillis() -> "এই reel-এর মেয়াদ শেষ হয়ে গেছে।"
+        else -> ""
+    }
+
+    fun isDownloaded(context: Context, id: String): Boolean = load(context).any { it.id == id }
+
+    /** Explicit tap on one reel: download just it, on any connection, right away. */
+    fun downloadOne(context: Context, post: Post): String {
+        val reason = downloadBlockReason(post)
+        if (reason.isNotBlank()) return reason
+        if (isDownloaded(context, post.id)) return "ইতিমধ্যে download করা আছে • Already downloaded"
+        val merged = (readCandidates(context).filter { it.optString("id") != post.id } + JSONObject()
+            .put("id", post.id).put("title", post.title.ifBlank { post.text }.take(200))
+            .put("creator", post.senderName).put("thumbnailUrl", post.thumbnailUrl.ifBlank { post.imageUrl })
+            .put("sourceUrl", post.videoUrl))
+        val arr = JSONArray(); merged.forEach { arr.put(it) }
+        runCatching { candidatesFile(context).writeText(arr.toString()) }
+        prefs(context).edit().putBoolean("ever_enabled", true).apply()
+        _progress.value = OfflineProgress(downloading = true, done = load(context).size,
+            total = load(context).size + merged.size,
+            currentTitle = post.title.ifBlank { post.text }, message = "Downloading…")
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE,
+            OneTimeWorkRequestBuilder<OfflineReelsWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .build()
+        )
+        return "Download শুরু হয়েছে • Offline videos-এ পাবেন"
+    }
 
     /**
      * Queue native reels for background download up to the chosen limit.
@@ -181,7 +221,9 @@ object OfflineReels {
         runCatching { candidatesFile(context).writeText(arr.toString()) }
         prefs(context).edit().putBoolean("ever_enabled", true).apply()
         _progress.value = OfflineProgress(downloading = true, done = existing.size,
-            total = existing.size + candidates.size, message = "Downloading in background…")
+            total = existing.size + candidates.size,
+            message = if (wifiOnly(context)) "Wi-Fi only চালু — Wi-Fi পেলেই download হবে (mobile data-তে অপেক্ষা করবে)"
+                      else "Downloading in background…")
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(if (wifiOnly(context)) NetworkType.UNMETERED else NetworkType.CONNECTED)
             .build()
@@ -249,6 +291,7 @@ class OfflineReelsWorker(
         val candidates = OfflineReels.readCandidates(context)
         val client = OkHttpClient()
         var done = OfflineReels.load(context).size
+        var failedCount = 0
         val total = done + candidates.size
         for (candidate in candidates) {
             if (isStopped) return@withContext Result.success()
@@ -269,9 +312,11 @@ class OfflineReelsWorker(
             val part = File(OfflineReels.dir(context), "$id.part")
             var attempt = 0
             var ok = false
+            var lastError = ""
+
             while (attempt < 3 && !ok && !isStopped) {
                 attempt++
-                ok = runCatching {
+                val result = runCatching {
                     val builder = Request.Builder().url(url)
                     if (part.exists() && part.length() > 0) {
                         builder.header("Range", "bytes=${part.length()}-")
@@ -288,7 +333,13 @@ class OfflineReelsWorker(
                     if (target.exists()) target.delete()
                     check(part.renameTo(target)) { "Rename failed" }
                     true
-                }.getOrDefault(false)
+                }
+                ok = result.getOrDefault(false)
+                if (!ok) {
+                    lastError = result.exceptionOrNull()?.message ?: "unknown error"
+                    // Stale partial file (server says range invalid): start clean.
+                    if (lastError.contains("416")) runCatching { part.delete() }
+                }
             }
             if (ok) {
                 done++
@@ -300,14 +351,19 @@ class OfflineReelsWorker(
                     bytes = target.length(), downloadedAt = System.currentTimeMillis()
                 ))
             }
+            if (!ok) failedCount++
             OfflineReels.setProgress(OfflineProgress(
                 downloading = true, done = done, total = total,
                 currentTitle = candidate.optString("title"),
-                message = if (ok) "Downloading…" else "One video failed, continuing…"))
+                failed = failedCount, lastError = if (ok) "" else lastError,
+                message = if (ok) "Downloading…" else "একটা ভিডিও fail হয়েছে: $lastError"))
         }
+        runCatching { java.io.File(OfflineReels.dir(context), "candidates.json").delete() }
         OfflineReels.setProgress(OfflineProgress(
             downloading = false, done = OfflineReels.load(context).size,
-            total = OfflineReels.limit(context), message = "Done • শেষ হয়েছে"))
+            total = OfflineReels.limit(context), failed = failedCount,
+            message = if (failedCount > 0) "শেষ হয়েছে — $failedCount-টা fail, Retry চাপুন"
+                      else "Done • শেষ হয়েছে"))
         Result.success()
     }
 }

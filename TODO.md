@@ -4,6 +4,25 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AI. Version 6.8.0 — Reels download/like/offline fix (2026-12-15)
+
+Rakib-এর report: কিছু video download হয় না, Like দিলে video পাল্টে যায়,
+offline download হয় না। Audit-এ পাওয়া root cause ও fix:
+
+- **Like দিলে video বদলানো:** feed order প্রতিবার posts update-এ (like/comment)
+  reshuffle হতো আর seen-filter বর্তমান reel বাদ দিত — pager-এর একই page-এ
+  অন্য video চলে আসত। এখন session order frozen; নতুন reel শেষে যোগ হয়।
+- **Download:** per-reel Download বাটনই ছিল না (শুধু offline pack)। এখন rail-এ
+  Download — native reel সরাসরি download (mobile data-তেও), embed হলে কারণসহ
+  toast (TikTok/YouTube নিয়মে download নয়)। isDownloadable-এ r2 reel বাদ
+  পড়ত (isReel false হলে) — ঠিক।
+- **Offline হয় না:** Wi-Fi only default ON + UNMETERED constraint — mobile
+  data-তে নীরবে অপেক্ষা করত, কোনো বার্তা ছিল না। এখন স্পষ্ট বার্তা, fail-এর
+  কারণ + Retry বাটন, stale partial (416) নিজে ঠিক করে, offline list আর
+  recompose-এ shuffle হয় না।
+- 📱 Phone retest: Like দিয়ে দেখা video বদলায় কিনা, native reel Download,
+  embed-এ কারণ toast, offline pack mobile data/Wi-Fi দুটোতেই।
+
 ## AH. Version 6.7.0 — AI Agent API, screenshot fix, agent call-admin (2026-12-15)
 
 Worker API 61.

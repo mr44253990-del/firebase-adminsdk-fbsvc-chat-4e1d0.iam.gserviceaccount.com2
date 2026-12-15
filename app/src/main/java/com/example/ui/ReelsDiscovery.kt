@@ -144,7 +144,8 @@ fun OfflineVideosScreen(
                     Button(
                         onClick = {
                             OfflineReels.enqueue(context, posts)
-                            Toast.makeText(context, "Background download শুরু হয়েছে", Toast.LENGTH_SHORT).show()
+                            val p = OfflineReels.progress.value
+                            Toast.makeText(context, p.message.ifBlank { "Background download শুরু হয়েছে" }, Toast.LENGTH_LONG).show()
                         },
                         modifier = Modifier.weight(1f)
                     ) {
@@ -156,6 +157,19 @@ fun OfflineVideosScreen(
                             Icon(Icons.Default.Pause, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Pause")
                         }
                     }
+                }
+                if (progress.failed > 0 && !progress.downloading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("⚠️ ${progress.failed}-টা fail হয়েছে" +
+                            if (progress.lastError.isNotBlank()) " (${progress.lastError})" else "",
+                            color = MaterialTheme.colorScheme.error, fontSize = 12.sp,
+                            modifier = Modifier.weight(1f))
+                        OutlinedButton(onClick = { OfflineReels.enqueue(context, posts) }) { Text("Retry") }
+                    }
+                }
+                if (wifiOnly) {
+                    Text("ℹ️ Wi-Fi only চালু আছে — mobile data-তে download অপেক্ষা করবে। এখনই চাইলে Wi-Fi only বন্ধ করুন, অথবা reel-এর Download বাটন চাপুন (সেটা mobile data-তেও চলবে)।",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Text(
                     "শুধু Convo-র নিজের (native) reel download হবে। TikTok/YouTube ভিডিও তাদের নিয়ম অনুযায়ী download করা যায় না, তাই সেগুলো offline list-এ থাকবে না। সর্বোচ্চ 2 GB জায়গা ব্যবহার হবে। এখন $nativeCount-টা native reel পাওয়া যাচ্ছে।",
@@ -171,7 +185,7 @@ fun OfflineVideosScreen(
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
-                items(items.shuffled(), key = { it.id }) { item ->
+                items(items.sortedByDescending { it.downloadedAt }, key = { it.id }) { item ->
                     Card(shape = RoundedCornerShape(18.dp)) {
                         Row(
                             Modifier.fillMaxWidth().clickable { onPlayOffline(item.toPost()) }.padding(10.dp),
