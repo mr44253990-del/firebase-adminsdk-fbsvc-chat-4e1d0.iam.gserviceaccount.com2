@@ -4,6 +4,31 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AB. Version 6.4.0 "Liquid Glass" — design round (2026-12-15)
+
+Research + agent discussion: `docs/DESIGN-2026-12-15.md`. Custom skill saved at
+`~/workspace/custom-skills/compose_liquid_glass_design/` (outside repo).
+
+**Unified glass:** `glassmorphic` now derives fill/rim from the active colour
+scheme (dynamic colour flows through), lit gradient rim, softer shadow; new
+`dynamicLiquidGlass` for the floating layer. No backdrop blur (GPU cost on
+mid-range phones). Post cards + comment bubbles moved off glass to solid
+`surfaceContainerLow` so scrolling lists stay cheap.
+
+**Bottom nav:** custom smart capsule — spring sliding selected indicator,
+unread badge on Chats, haptic on switch, press-scale, 11sp labels, Tab
+semantics. Same five slots/tab indices; create stays centred.
+
+**Motion:** reduce-motion now stills create button, brand ring/sheen, glow
+edge, tab entrance, logo tile, waveform and premium background drift.
+Create button colours come from the scheme instead of hardcoded rainbow.
+
+**Accessibility touched areas:** nav labels 10sp -> 11sp with selected weight,
+comment name 11sp -> 12sp, reply-to 9sp -> 11sp, ModernTitle subtitle 12sp,
+brand chip 8.5sp -> 10sp, empty states larger type + icon medallion.
+
+📱 NOT visually tested on a real phone yet (Infinix HOT 40 check pending).
+
 ## AA. Version 6.3.0 "Locked & Light" — rules hardening + R8 (2026-12-15)
 
 Publish order + rollback: `docs/RULES-PUBLISH-BN.md`. **Rules protect nothing

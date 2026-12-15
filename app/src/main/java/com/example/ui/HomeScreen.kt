@@ -27,6 +27,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -640,69 +644,157 @@ fun HomeScreen(
             }
         },
         bottomBar = {
-            if (currentTab != 6) Box(
-                Modifier
-                    .fillMaxWidth()
-                    .windowInsetsPadding(androidx.compose.foundation.layout.WindowInsets.navigationBars)
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
-            ) {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-                    tonalElevation = 0.dp,
-                    windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
-                    modifier = Modifier
+            if (currentTab != 6) {
+                // v6.4 smart capsule: dynamic liquid-glass pill, a spring sliding
+                // selected indicator, unread badge on Chats, haptic on switch and
+                // press-scale micro-interaction. Same five slots and tab indices
+                // as before, so navigation structure is unchanged.
+                val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+                val totalUnread = unreadCounts.values.sum()
+                val selectedSlot = when (currentTab) {
+                    0 -> 0
+                    1 -> 1
+                    2 -> 3
+                    5 -> 4
+                    else -> -1
+                }
+                Box(
+                    Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(30.dp))
-                        .shadow(18.dp, RoundedCornerShape(30.dp), ambientColor = MaterialTheme.colorScheme.primary.copy(alpha = .35f), spotColor = MaterialTheme.colorScheme.primary.copy(alpha = .35f))
-                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .18f), RoundedCornerShape(30.dp))
-                        .novaGlowEdge()
+                        .windowInsetsPadding(androidx.compose.foundation.layout.WindowInsets.navigationBars)
+                        .padding(horizontal = 14.dp, vertical = 8.dp)
                 ) {
-                NavigationBarItem(
-                    selected = currentTab == 0,
-                    onClick = { viewModel.setCurrentTab(0) },
-                    modifier = Modifier.coachTarget("nav_home"),
-                    icon = { NovaNavIcon(Icons.Default.Home, "Home", selected = currentTab == 0) },
-                    label = { Text(tr("Home"), fontSize = 10.sp) }
-                )
-                NavigationBarItem(
-                    selected = currentTab == 1,
-                    onClick = { viewModel.setCurrentTab(1) },
-                    modifier = Modifier.coachTarget("nav_chats"),
-                    icon = { NovaNavIcon(Icons.Default.Chat, "Chats", selected = currentTab == 1) },
-                    label = { Text(tr("Chats"), fontSize = 10.sp) }
-                )
-                NavigationBarItem(
-                    selected = false,
-                    onClick = { showCreateHub = true },
-                    modifier = Modifier.coachTarget("nav_create"),
-                    icon = {
-                        NovaCreateButton()
-                    },
-                    label = null
-                )
-                // Always five slots so the create (+) button stays centred. When the admin
-                // turns Reels off (for everyone, admin included) the slot becomes Groups.
-                if (flagshipConfig.reelsEnabled) NavigationBarItem(
-                    selected = currentTab == 6,
-                    onClick = { viewModel.openReel() },
-                    modifier = Modifier.coachTarget("nav_slot4"),
-                    icon = { NovaNavIcon(Icons.Default.SmartDisplay, "Reels", selected = false) },
-                    label = { Text(tr("Reels"), fontSize = 10.sp) }
-                ) else NavigationBarItem(
-                    selected = currentTab == 2,
-                    onClick = { viewModel.setCurrentTab(2) },
-                    modifier = Modifier.coachTarget("nav_slot4"),
-                    icon = { NovaNavIcon(Icons.Default.Groups, "Groups", selected = currentTab == 2) },
-                    label = { Text(tr("Groups"), fontSize = 10.sp) }
-                )
-                NavigationBarItem(
-                    selected = currentTab == 5,
-                    onClick = { viewModel.setCurrentTab(5) },
-                    modifier = Modifier.coachTarget("nav_friends"),
-                    icon = { NovaNavIcon(Icons.Default.PeopleAlt, "Friends", selected = currentTab == 5) },
-                    label = { Text(tr("Friends"), fontSize = 10.sp) }
-                )
-            }
+                    BoxWithConstraints(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(68.dp)
+                            .shadow(16.dp, RoundedCornerShape(34.dp), ambientColor = MaterialTheme.colorScheme.primary.copy(alpha = .30f), spotColor = MaterialTheme.colorScheme.primary.copy(alpha = .30f))
+                            .dynamicLiquidGlass(RoundedCornerShape(34.dp))
+                    ) {
+                        val slotWidth = maxWidth / 5
+                        val indicatorX by animateDpAsState(
+                            targetValue = if (selectedSlot >= 0) slotWidth * selectedSlot else slotWidth * 2,
+                            animationSpec = spring(dampingRatio = .72f, stiffness = Spring.StiffnessMediumLow),
+                            label = "nav_indicator_x"
+                        )
+                        val indicatorAlpha by animateFloatAsState(
+                            targetValue = if (selectedSlot >= 0) 1f else 0f,
+                            animationSpec = tween(180),
+                            label = "nav_indicator_alpha"
+                        )
+                        Box(
+                            Modifier
+                                .align(Alignment.CenterStart)
+                                .offset(x = indicatorX + 5.dp)
+                                .width(slotWidth - 10.dp)
+                                .height(54.dp)
+                                .graphicsLayer { alpha = indicatorAlpha }
+                                .clip(RoundedCornerShape(27.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = .92f),
+                                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = .82f)
+                                        )
+                                    )
+                                )
+                                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = .22f), RoundedCornerShape(27.dp))
+                        )
+                        Row(Modifier.fillMaxSize()) {
+                            @Composable
+                            fun RowScope.NavSlot(
+                                slot: Int,
+                                label: String,
+                                coachId: String,
+                                badgeCount: Int = 0,
+                                onClick: () -> Unit,
+                                icon: @Composable () -> Unit
+                            ) {
+                                val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                                val pressed by interaction.collectIsPressedAsState()
+                                val pressScale by animateFloatAsState(
+                                    if (pressed) .92f else 1f,
+                                    spring(dampingRatio = .55f, stiffness = Spring.StiffnessMedium),
+                                    label = "nav_press"
+                                )
+                                val isSelected = selectedSlot == slot
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .coachTarget(coachId)
+                                        .semantics {
+                                            role = androidx.compose.ui.semantics.Role.Tab
+                                            selected = isSelected
+                                        }
+                                        .clickable(
+                                            interactionSource = interaction,
+                                            indication = null,
+                                            onClickLabel = label
+                                        ) {
+                                            haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                                            onClick()
+                                        }
+                                        .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
+                                        .padding(vertical = 7.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.Center
+                                ) {
+                                    if (badgeCount > 0) {
+                                        BadgedBox(badge = {
+                                            Badge(containerColor = MaterialTheme.colorScheme.error) {
+                                                Text(
+                                                    if (badgeCount > 99) "99+" else badgeCount.toString(),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }) { icon() }
+                                    } else icon()
+                                    Text(
+                                        label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                            NavSlot(0, tr("Home"), "nav_home", onClick = { viewModel.setCurrentTab(0) }) {
+                                NovaNavIcon(Icons.Default.Home, tr("Home"), selected = currentTab == 0)
+                            }
+                            NavSlot(1, tr("Chats"), "nav_chats", badgeCount = totalUnread, onClick = { viewModel.setCurrentTab(1) }) {
+                                NovaNavIcon(Icons.Default.Chat, tr("Chats"), selected = currentTab == 1)
+                            }
+                            // Centre create button keeps its slot; no label, larger target.
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .coachTarget("nav_create")
+                                    .semantics { role = androidx.compose.ui.semantics.Role.Button }
+                                    .clickable(onClickLabel = tr("Create")) {
+                                        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                                        showCreateHub = true
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) { NovaCreateButton() }
+                            // Always five slots so create stays centred. Reels off -> Groups.
+                            if (flagshipConfig.reelsEnabled) {
+                                NavSlot(3, tr("Reels"), "nav_slot4", onClick = { viewModel.openReel() }) {
+                                    NovaNavIcon(Icons.Default.SmartDisplay, tr("Reels"), selected = false)
+                                }
+                            } else {
+                                NavSlot(3, tr("Groups"), "nav_slot4", onClick = { viewModel.setCurrentTab(2) }) {
+                                    NovaNavIcon(Icons.Default.Groups, tr("Groups"), selected = currentTab == 2)
+                                }
+                            }
+                            NavSlot(4, tr("Friends"), "nav_friends", onClick = { viewModel.setCurrentTab(5) }) {
+                                NovaNavIcon(Icons.Default.PeopleAlt, tr("Friends"), selected = currentTab == 5)
+                            }
+                        }
+                    }
+                }
             }
         },
         floatingActionButton = {
@@ -4606,7 +4698,7 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
             .then(postCanvasTexture(post.backgroundStyle).let { tex -> if (tex == "none") Modifier else Modifier.clip(postShape).drawBehind { drawThemeTexture(tex, Color.White, 1.2f) } })
             .border(1.dp, Color.White.copy(alpha = .24f), postShape)
     } else {
-        Modifier.fillMaxWidth().glassmorphic(isDark = isDark, shape = postShape)
+        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow, postShape).border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f), postShape)
     }).graphicsLayer { scaleX = postScale; scaleY = postScale }
     val primaryPostText = if (styledPost) Color.White else MaterialTheme.colorScheme.onSurface
 
@@ -5080,23 +5172,19 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                                 // Rounded bubble container
                                 Box(
                                     modifier = Modifier
-                                        .glassmorphic(
-                                            isDark = isDark,
-                                            backgroundColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                                            borderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f),
-                                            shape = RoundedCornerShape(24.dp)
-                                        )
+                                        .background(MaterialTheme.colorScheme.surfaceContainerLow, RoundedCornerShape(24.dp))
+                                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .45f), RoundedCornerShape(24.dp))
                                         .padding(horizontal = 12.dp, vertical = 8.dp)
                                 ) {
                                     Column {
                                         Text(
                                             text = c.senderName,
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 11.sp,
+                                            fontSize = 12.sp,
                                             color = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.clickable { commenter?.let(onProfileSelected) }
                                         )
-                                        if(c.replyToName.isNotBlank()) Text("Replying to ${c.replyToName}",fontSize=9.sp,color=MaterialTheme.colorScheme.secondary)
+                                        if(c.replyToName.isNotBlank()) Text("Replying to ${c.replyToName}",fontSize=11.sp,color=MaterialTheme.colorScheme.secondary)
                                         Spacer(modifier = Modifier.height(2.dp))
                                         CommentBody(c.text)
                                     }

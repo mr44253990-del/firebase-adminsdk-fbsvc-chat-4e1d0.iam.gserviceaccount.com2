@@ -42,7 +42,8 @@ fun PremiumBackground(modifier: Modifier = Modifier, liquid: Boolean = false, co
     val orbC = MaterialTheme.colorScheme.secondary.copy(alpha = if (dark) .10f else .10f)
     // v5.0: the light pools drift very slowly, so the whole app feels alive. Only the draw
     // phase re-runs (no recomposition, no layout), which keeps it cheap.
-    val drift = androidx.compose.animation.core.rememberInfiniteTransition(label = "premium_bg").animateFloat(
+    val reduceMotion = com.example.ui.rememberReduceMotion()
+    val driftAnim = androidx.compose.animation.core.rememberInfiniteTransition(label = "premium_bg").animateFloat(
         0f, 1f,
         androidx.compose.animation.core.infiniteRepeatable(
             androidx.compose.animation.core.tween(16000, easing = androidx.compose.animation.core.FastOutSlowInEasing),
@@ -53,7 +54,7 @@ fun PremiumBackground(modifier: Modifier = Modifier, liquid: Boolean = false, co
     Box(
         modifier.fillMaxSize().background(gradient).drawBehind {
             val r = size.minDimension
-            val d = drift.value
+            val d = if (reduceMotion) .5f else driftAnim.value
             val a = Offset(size.width * (.05f + .22f * d), size.height * (.12f + .05f * d))
             val b = Offset(size.width * (1.0f - .25f * d), size.height * (.45f + .08f * d))
             val c = Offset(size.width * (.3f + .2f * d), size.height * (.95f - .08f * d))

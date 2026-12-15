@@ -1,3 +1,6 @@
+• NEW 6.4 — Liquid Glass: the bottom navigation is a smart glass capsule with a spring sliding indicator, an unread badge on Chats and a light haptic on tap.
+• Glass now follows your theme and dynamic colour; list cards use a lighter solid surface so scrolling stays smooth.
+• Reduce motion now also stills the create button, logo, waveform and background drift, saving battery.
 • NEW 6.3 — Locked & Light: your private profile data (date of birth, device info, notification token, blocked list) is no longer visible to other users. The directory now reads a public profile card only.
 • Notifications are safer: the server now finds the recipient's device itself, so nobody can send pushes pretending to be you.
 • Private posts are truly private now — only you can read them.

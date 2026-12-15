@@ -173,12 +173,44 @@ fun Modifier.liquidGlass(shape: Shape, tint: Color = LiquidViolet, strength: Flo
     .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = .09f * strength), Color(0xFF0B0920).copy(alpha = .62f), Color(0xFF07061A).copy(alpha = .78f))))
     .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(alpha = .38f), tint.copy(alpha = .45f), LiquidBlue.copy(alpha = .30f), Color.White.copy(alpha = .10f))), shape)
 
+/**
+ * Dynamic liquid glass (v6.4): same lit-rim recipe as [liquidGlass] but the
+ * fill and rim come from the active colour scheme, so the floating layer
+ * follows dynamic colour and every theme. Solid enough to stay legible over
+ * busy content; no backdrop blur, so it is cheap on mid-range phones.
+ */
+@Composable
+fun Modifier.dynamicLiquidGlass(shape: Shape, strength: Float = 1f): Modifier {
+    val scheme = androidx.compose.material3.MaterialTheme.colorScheme
+    val dark = scheme.background.let { (0.299f * it.red + 0.587f * it.green + 0.114f * it.blue) < 0.5f }
+    val fillTop = scheme.surfaceContainerHigh.copy(alpha = (if (dark) .88f else .84f) * strength)
+    val fillBottom = scheme.surface.copy(alpha = (if (dark) .92f else .88f) * strength)
+    return this
+        .clip(shape)
+        .background(Brush.verticalGradient(listOf(fillTop, fillBottom)))
+        .border(
+            1.dp,
+            Brush.linearGradient(
+                listOf(
+                    Color.White.copy(alpha = if (dark) .38f else .90f),
+                    scheme.primary.copy(alpha = .35f),
+                    scheme.tertiary.copy(alpha = .28f),
+                    Color.White.copy(alpha = if (dark) .10f else .45f)
+                )
+            ),
+            shape
+        )
+}
+
 /** The glossy rounded app tile with the Convo mark, a floor reflection and an optional orbit ring. */
 @Composable
 fun LiquidLogoTile(size: Dp = 156.dp, orbit: Boolean = false, modifier: Modifier = Modifier) {
+    val reduceMotion = rememberReduceMotion()
     val motion = rememberInfiniteTransition(label = "tile")
-    val spin by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(11_000, easing = LinearEasing)), label = "tile_spin")
-    val breathe by motion.animateFloat(.97f, 1.03f, infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "tile_breathe")
+    val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(11_000, easing = LinearEasing)), label = "tile_spin")
+    val breatheAnim by motion.animateFloat(.97f, 1.03f, infiniteRepeatable(tween(2600, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "tile_breathe")
+    val spin = if (reduceMotion) 40f else spinAnim
+    val breathe = if (reduceMotion) 1f else breatheAnim
     val shape = RoundedCornerShape(size * .30f)
     Box(modifier.size(size * 1.55f, size * 1.38f), contentAlignment = Alignment.Center) {
         Canvas(Modifier.fillMaxSize()) {
@@ -225,7 +257,9 @@ fun LiquidWordmark(fontSize: Int = 40, modifier: Modifier = Modifier) {
 /** Animated voice waveform flanked by two fading lines (divider under the wordmark, call status). */
 @Composable
 fun LiquidWaveform(modifier: Modifier = Modifier, bars: Int = 9, lines: Boolean = true, active: Boolean = true) {
-    val t by rememberInfiniteTransition(label = "wave").animateFloat(0f, (2 * PI).toFloat(), infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "wave_t")
+    val reduceMotion = rememberReduceMotion()
+    val tAnim by rememberInfiniteTransition(label = "wave").animateFloat(0f, (2 * PI).toFloat(), infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "wave_t")
+    val t = if (reduceMotion || !active) 0.8f else tAnim
     Canvas(modifier.height(30.dp).width(if (lines) 260.dp else 120.dp)) {
         val cx = size.width / 2f; val cy = size.height / 2f
         val gap = 6.dp.toPx(); val bw = 3.dp.toPx()

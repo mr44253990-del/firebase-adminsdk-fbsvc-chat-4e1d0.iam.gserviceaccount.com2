@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -43,6 +44,15 @@ import androidx.compose.ui.unit.dp
  * edge for floating bars.
  */
 
+/** Shared reduce-motion state (Settings -> Smart tools), loaded once. */
+@Composable
+fun rememberReduceMotion(): Boolean {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) { SmartPrefs.load(ctx) }
+    val reduce by SmartPrefs.reduceMotion.collectAsState()
+    return reduce
+}
+
 /** Bottom-bar icon that pops with a spring and gets a soft glow when its tab is selected. */
 @Composable
 fun NovaNavIcon(icon: ImageVector, description: String, selected: Boolean) {
@@ -59,17 +69,21 @@ fun NovaNavIcon(icon: ImageVector, description: String, selected: Boolean) {
 /** The centre "create" button: breathing gradient core inside a slowly rotating light ring. */
 @Composable
 fun NovaCreateButton() {
+    val reduceMotion = rememberReduceMotion()
+    val scheme = MaterialTheme.colorScheme
     val motion = rememberInfiniteTransition(label = "create_btn")
-    val spin by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "spin")
-    val breathe by motion.animateFloat(.96f, 1.05f, infiniteRepeatable(tween(1500, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breathe")
+    val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(5200, easing = LinearEasing)), label = "spin")
+    val breatheAnim by motion.animateFloat(.96f, 1.05f, infiniteRepeatable(tween(1500, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breathe")
+    val spin = if (reduceMotion) 0f else spinAnim
+    val breathe = if (reduceMotion) 1f else breatheAnim
     Box(Modifier.size(56.dp), contentAlignment = Alignment.Center) {
         Box(
             Modifier.size(56.dp).graphicsLayer { rotationZ = spin }.clip(CircleShape)
-                .background(Brush.sweepGradient(listOf(Color(0xFF36D8E6), Color(0xFF674CFF), Color(0xFFFF36BE), Color(0xFFFFB03A), Color(0xFF36D8E6))))
+                .background(Brush.sweepGradient(listOf(scheme.secondary, scheme.primary, scheme.tertiary, scheme.secondary)))
         )
         Box(
             Modifier.size(49.dp).graphicsLayer { scaleX = breathe; scaleY = breathe }.clip(CircleShape)
-                .background(Brush.linearGradient(listOf(Color(0xFF674CFF), Color(0xFFFF36BE))))
+                .background(Brush.linearGradient(listOf(scheme.primary, scheme.tertiary)))
                 .border(1.dp, Color.White.copy(alpha = .45f), CircleShape),
             contentAlignment = Alignment.Center
         ) { Icon(Icons.Default.Add, contentDescription = "Create", tint = Color.White, modifier = Modifier.size(27.dp)) }
@@ -78,10 +92,15 @@ fun NovaCreateButton() {
 
 /** Replays a short fade + rise + settle every time [tab] changes (no state is lost). */
 fun Modifier.novaTabEntrance(tab: Int): Modifier = composed {
+    val reduceMotion = rememberReduceMotion()
     val progress = remember { Animatable(1f) }
-    LaunchedEffect(tab) {
-        progress.snapTo(0f)
-        progress.animateTo(1f, tween(340, easing = FastOutSlowInEasing))
+    LaunchedEffect(tab, reduceMotion) {
+        if (reduceMotion) {
+            progress.snapTo(1f)
+        } else {
+            progress.snapTo(0f)
+            progress.animateTo(1f, tween(340, easing = FastOutSlowInEasing))
+        }
     }
     graphicsLayer {
         alpha = .35f + .65f * progress.value
@@ -93,7 +112,9 @@ fun Modifier.novaTabEntrance(tab: Int): Modifier = composed {
 
 /** Thin moving light line along the top edge of a bar. */
 fun Modifier.novaGlowEdge(): Modifier = composed {
-    val shift by rememberInfiniteTransition(label = "edge").animateFloat(0f, 1f, infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "edge_shift")
+    val reduceMotion = rememberReduceMotion()
+    val shiftAnim by rememberInfiniteTransition(label = "edge").animateFloat(0f, 1f, infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "edge_shift")
+    val shift = if (reduceMotion) .5f else shiftAnim
     val a = MaterialTheme.colorScheme.primary
     val b = MaterialTheme.colorScheme.tertiary
     drawBehind {
@@ -114,9 +135,12 @@ fun Modifier.novaGlowEdge(): Modifier = composed {
  */
 @Composable
 fun NovaBrandTitle(logo: @Composable () -> Unit, role: String, online: Boolean, firstName: String) {
+    val reduceMotion = rememberReduceMotion()
     val motion = rememberInfiniteTransition(label = "brand")
-    val spin by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(if (role == "user") 14000 else 6000, easing = LinearEasing)), label = "brand_spin")
-    val sheen by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(3200, easing = LinearEasing)), label = "brand_sheen")
+    val spinAnim by motion.animateFloat(0f, 360f, infiniteRepeatable(tween(if (role == "user") 14000 else 6000, easing = LinearEasing)), label = "brand_spin")
+    val sheenAnim by motion.animateFloat(0f, 1f, infiniteRepeatable(tween(3200, easing = LinearEasing)), label = "brand_sheen")
+    val spin = if (reduceMotion) 0f else spinAnim
+    val sheen = if (reduceMotion) .35f else sheenAnim
     val ring = when (role) {
         "admin" -> listOf(Color(0xFF19E3C2), Color(0xFF6C5CE7), Color(0xFF36D8E6), Color(0xFF19E3C2))
         "staff" -> listOf(Color(0xFF3AA0FF), Color(0xFF6C5CE7), Color(0xFF3AA0FF))
@@ -153,7 +177,7 @@ fun NovaBrandTitle(logo: @Composable () -> Unit, role: String, online: Boolean, 
                         chip,
                         color = if (role == "premium") Color(0xFF3A2A06) else Color.White,
                         fontWeight = androidx.compose.ui.text.font.FontWeight.Black,
-                        fontSize = androidx.compose.ui.unit.TextUnit(8.5f, androidx.compose.ui.unit.TextUnitType.Sp),
+                        fontSize = androidx.compose.ui.unit.TextUnit(10f, androidx.compose.ui.unit.TextUnitType.Sp),
                         letterSpacing = androidx.compose.ui.unit.TextUnit(1f, androidx.compose.ui.unit.TextUnitType.Sp),
                         modifier = Modifier.clip(CircleShape)
                             .background(Brush.linearGradient(if (role == "premium") listOf(Color(0xFFFFE08A), Color(0xFFFF9D2E)) else listOf(Color(0xFF0FA89A), Color(0xFF6C5CE7)), start = Offset(sheen * 120f, 0f), end = Offset(sheen * 120f + 90f, 40f)))

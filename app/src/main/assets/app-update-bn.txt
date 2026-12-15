@@ -1,3 +1,6 @@
+• নতুন 6.4 — Liquid Glass: নিচের navigation এখন স্মার্ট glass capsule — selected tab-এ spring indicator সরে, Chats-এ unread badge, tap-এ হালকা haptic।
+• Glass এখন আপনার theme/dynamic colour অনুযায়ী রঙ বদলায়; list-এর card হালকা solid surface, তাই scroll আরও smooth।
+• Reduce motion এখন create button, logo, waveform আর background drift-ও থামায় — battery বাঁচে।
 • নতুন 6.3 — Locked & Light: আপনার ব্যক্তিগত তথ্য (জন্মতারিখ, ডিভাইসের তথ্য, নোটিফিকেশন টোকেন, ব্লক লিস্ট) আর অন্য user-রা দেখতে পাবে না। Directory এখন শুধু public profile card পড়ে।
 • নোটিফিকেশন আরও নিরাপদ: server নিজেই প্রাপকের ডিভাইস খুঁজে নেয়, কেউ আপনার নাম ভাঁড়িয়ে push পাঠাতে পারবে না।
 • Private post এখন সত্যিই private — শুধু আপনিই পড়তে পারবেন।

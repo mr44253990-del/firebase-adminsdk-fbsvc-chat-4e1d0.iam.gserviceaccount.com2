@@ -20,7 +20,15 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
-/** Translucent surface used throughout the app. Real device content remains visible below it. */
+/**
+ * The one glass material (v6.4 unified): a translucent fill derived from the
+ * active colour scheme, so dynamic colour and every app theme flow through it,
+ * a lit gradient rim (bright top edge fading to the scheme outline) and a soft
+ * shadow. No backdrop blur: `Modifier.blur` blurs own content, not what is
+ * behind, and true backdrop blur costs too much GPU on mid-range phones.
+ * Use on the floating layer only (bars, composer, sheets, popups), never on
+ * scrolling list rows. Callers may still override fill/border for chat themes.
+ */
 @Composable
 fun Modifier.glassmorphic(
     isDark: Boolean? = null,
@@ -28,16 +36,31 @@ fun Modifier.glassmorphic(
     borderColor: Color? = null,
     shape: Shape = RoundedCornerShape(28.dp)
 ): Modifier {
-    val dark = isDark ?: (MaterialTheme.colorScheme.background.luminance() < 0.5f)
-    val background = backgroundColor ?: if (dark) {
-        Color(0xFF151824).copy(alpha = .78f)
+    val scheme = MaterialTheme.colorScheme
+    val dark = isDark ?: (scheme.background.luminance() < 0.5f)
+    val fill = backgroundColor ?: scheme.surfaceContainerHigh.copy(alpha = if (dark) .82f else .78f)
+    val rim = if (borderColor != null) {
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(borderColor, borderColor.copy(alpha = borderColor.alpha * .45f))
+        )
     } else {
-        Color.White.copy(alpha = .72f)
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(
+                Color.White.copy(alpha = if (dark) .34f else .85f),
+                scheme.primary.copy(alpha = .28f),
+                scheme.tertiary.copy(alpha = .20f),
+                scheme.outlineVariant.copy(alpha = .55f)
+            )
+        )
     }
-    val border = borderColor ?: if (dark) Color.White.copy(alpha = .13f) else Color.White.copy(alpha = .88f)
-    return shadow(18.dp, shape, ambientColor = Color.Black.copy(alpha = .16f), spotColor = Color.Black.copy(alpha = .10f))
-        .background(background, shape)
-        .border(1.dp, border, shape)
+    return shadow(10.dp, shape, ambientColor = scheme.primary.copy(alpha = .18f), spotColor = Color.Black.copy(alpha = .12f))
+        .background(
+            androidx.compose.ui.graphics.Brush.verticalGradient(
+                listOf(fill.copy(alpha = (fill.alpha + .06f).coerceAtMost(1f)), fill)
+            ),
+            shape
+        )
+        .border(1.dp, rim, shape)
 }
 
 private val PremiumShapes = Shapes(
