@@ -1,5 +1,12 @@
 # Rules Publish Guide — v6.3.0 (বাংলা, ধাপে ধাপে)
 
+
+> **v6.6.0 note:** `firestore.rules`-এ শুধু একটা additive বদল —
+> `reel_import_queue` create-এর `hasOnly` list-এ `expiresAfterMonths`
+> (মান 0/1/2/3)। Worker দিয়ে import হলে rules লাগে না (service account),
+> কিন্তু in-app fallback-এর জন্য নতুন rules publish করা ভালো। আগের
+> publish order-ই চলবে।
+
 ⚠️ **সবচেয়ে জরুরি কথা:** repo-তে rules লিখলেই সুরক্ষা চালু হয় না।
 Firebase Console-এ publish না করা পর্যন্ত পুরনো rules-ই চলবে। নিচের ক্রম
 ভুল করলে directory ফাঁকা দেখাতে পারে বা push বন্ধ হতে পারে — ক্রম মেনে চলো।

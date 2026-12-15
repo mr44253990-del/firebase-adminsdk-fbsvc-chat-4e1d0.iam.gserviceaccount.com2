@@ -184,7 +184,9 @@ data class Post(
     val audioTitle: String = "",
     val audioArtist: String = "",
     val audioArtwork: String = "",
-    val audioSource: String = ""
+    val audioSource: String = "",
+    /** Lowercase search tokens (title/tags/creator/category) for reels search (v6.6). */
+    val searchKeywords: List<String> = emptyList()
 )
 
 data class PostComment(
@@ -365,18 +367,24 @@ object ReelLinks {
             // (ReelEmbedPlayer.EMBED_ORIGIN); without a Referer/origin YouTube
             // blocks playback with Error 153 "player configuration error".
             "youtube" -> "https://www.youtube-nocookie.com/embed/$videoId" +
-                "?autoplay=1&mute=$mute&playsinline=1&rel=0&enablejsapi=1&loop=1&playlist=$videoId" +
+                "?autoplay=1&mute=$mute&playsinline=1&rel=0&enablejsapi=1&loop=1&playlist=$videoId&controls=0&modestbranding=1&iv_load_policy=3&fs=0" +
                 "&origin=https%3A%2F%2Fconvo-chat-companion.mr4425390.workers.dev"
             "tiktok" -> "https://www.tiktok.com/player/v1/$videoId" +
-                "?embed_from=oembed&autoplay=1&muted=$mute&controls=1&progress_bar=0&play_button=0" +
-                "&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0"
+                "?embed_from=oembed&autoplay=1&muted=$mute&controls=0&progress_bar=0&play_button=0" +
+                "&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0&native_context_menu=0"
             // api=1 / api=postMessage opt in to the player postMessage API so
             // the embed page can report ready/playing/error to the app bridge.
-            "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1&api=1"
-            "dailymotion" -> "https://www.dailymotion.com/embed/video/$videoId?autoplay=1&mute=$mute&playsinline=1&api=postMessage"
+            "vimeo" -> "https://player.vimeo.com/video/$videoId?autoplay=1&muted=$mute&playsinline=1&loop=1&api=1&controls=0&title=0&byline=0&portrait=0&dnt=1"
+            "dailymotion" -> "https://www.dailymotion.com/embed/video/$videoId?autoplay=1&mute=$mute&playsinline=1&api=postMessage&queue-enable=false&sharing-enable=false"
             else -> ""
         }
     }
+
+    /** Search tokens for a reel: title/text/tags/creator/category/provider words. */
+    fun searchKeywords(vararg fields: String, tags: List<String> = emptyList()): List<String> =
+        (fields.flatMap { it.lowercase().split(Regex("[^\\p{L}\\p{N}@#_-]+")) } +
+            tags.map { it.lowercase().trim('#') })
+            .map { it.trim('@', '#') }.filter { it.length in 2..40 }.distinct().take(60)
 
     /** Hosts the embed WebView may navigate to (player + its own subresources/pages). */
     fun isAllowedEmbedHost(host: String?): Boolean {

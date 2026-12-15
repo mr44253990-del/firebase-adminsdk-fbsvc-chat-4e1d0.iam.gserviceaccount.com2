@@ -1,3 +1,4 @@
+• নতুন 6.6.0 — Reels এখন instant ও random: অ্যাপ খুললেই পেছনে ভিডিও ready, একবার দেখা ভিডিও আবার আসবে না। Offline videos (Settings থেকে limit বেছে background download — শুধু Convo-র নিজের reel, TikTok/YouTube নয়), Reels search, tap-এ pause/play, double-tap-এ like, পরিষ্কার উপরের বার ও ছোট like rail, share-এ শুধু Convo link। Admin: link bulk delete + 1/2/3 মাসের expiry।
 • ঠিক হলো 6.5.3 — TikTok/YouTube reel এখন server-এর আসল embed page থেকে চলবে, তাই কালো screen-এর সমস্যা দূর হবে। Sound নিজে থেকেই on, পরের ভিডিও preload, আর fail হলে thumbnail-সহ Retry / Open original ও ছোট diagnostic code দেখাবে।
 • ঠিক হলো 6.5.2 — TikTok/YouTube থেকে আনা reel এখন সত্যিই চলবে (আগে কালো screen / "configuration error" আসত)। Sound নিজে থেকেই on থাকবে, পরের ভিডিওগুলো আগে থেকে load থাকবে যাতে দুর্বল net-এও smooth চলে, আর ভিডিও fail হলে কালো screen-এর বদলে Retry / Open original আসবে।
 • ঠিক করা হয়েছে 6.5.1 — ভিডিও কলে নিজের preview-তে tap করে বড়/ছোট বদলালে আর crash হবে না।

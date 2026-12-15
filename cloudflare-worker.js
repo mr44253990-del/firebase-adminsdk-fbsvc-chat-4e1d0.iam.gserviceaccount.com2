@@ -12,7 +12,7 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 59;
+const WORKER_API_VERSION = 60;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
 const WORKER_RELEASE = "6.5.3";
@@ -38,7 +38,7 @@ export default {
     // plus drip-publishing due reel_import_queue items (v6.5). NOTE: scheduled() only
     // runs when a Cron Trigger is enabled for this Worker in the Cloudflare dashboard
     // (Workers -> Settings -> Triggers, e.g. "*/15 * * * *"); no trigger exists in-repo.
-    ctx.waitUntil(Promise.allSettled([expireStalePresence(env), dripPublishReels(env)]));
+    ctx.waitUntil(Promise.allSettled([expireStalePresence(env), dripPublishReels(env), expireReels(env)]));
   },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1044,7 +1044,8 @@ export default {
       if (!/^[A-Za-z0-9_-]{4,160}$/.test(reelId)) return htmlResponse("Invalid reel link", 400);
       try {
         const post = await firestoreGet(env, `posts/${reelId}`);
-        if (!post || (post.isPrivate === true || post.private === true)) {
+        if (!post || (post.isPrivate === true || post.private === true) ||
+            (Number(post.expiresAt || 0) > 0 && Number(post.expiresAt) <= Date.now())) {
           return landingResponse(landingPage({
             title: "Convo Chat Reel",
             description: "Watch reels, chat and call on Convo Chat.",
@@ -1058,6 +1059,8 @@ export default {
         const description = String(post.text || "Watch this reel on Convo Chat").slice(0, 240);
         const image = safeHttpsUrl(post.thumbnailUrl || post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : ""));
         const video = safeHttpsUrl(post.videoUrl);
+        const embedProvider = ["youtube","tiktok","vimeo","dailymotion"].includes(String(post.provider || "")) ? String(post.provider) : "";
+        const embedId = /^[A-Za-z0-9_-]{4,30}$/.test(String(post.providerVideoId || "")) ? String(post.providerVideoId) : "";
         return landingResponse(landingPage({
           title: `${title} — Convo Chat`,
           description,
@@ -1065,7 +1068,9 @@ export default {
           ogType: "video.other",
           body: `${video
             ? `<video class="media" controls preload="metadata" ${image ? `poster="${escapeHtml(image)}"` : ""}><source src="${escapeHtml(video)}"></video>`
-            : image ? `<img class="media" src="${escapeHtml(image)}" alt="">` : `<div class="logo">▶</div>`}
+            : (embedProvider && embedId)
+              ? `<iframe class="media" style="aspect-ratio:9/16;max-height:70vh;border:0" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen src="/embed/reel?provider=${embedProvider}&id=${encodeURIComponent(embedId)}&autoplay=0&muted=0"></iframe>`
+              : image ? `<img class="media" src="${escapeHtml(image)}" alt="">` : `<div class="logo">▶</div>`}
 <h1>${escapeHtml(title)}</h1>
 <p class="lead">${escapeHtml(description)}</p>
 <p class="meta">by ${escapeHtml(String(post.senderName || post.authorName || "Convo Chat user").slice(0, 80))}</p>
@@ -1115,7 +1120,8 @@ export default {
       if (!/^[A-Za-z0-9_-]{4,160}$/.test(postId)) return htmlResponse("Invalid post link", 400);
       try {
         const post = await firestoreGet(env, `posts/${postId}`);
-        if (!post || (post.isPrivate === true || post.private === true)) return htmlResponse("Post not found", 404);
+        if (!post || (post.isPrivate === true || post.private === true) ||
+            (Number(post.expiresAt || 0) > 0 && Number(post.expiresAt) <= Date.now())) return htmlResponse("Post not found", 404);
         const title = String(post.title || `${post.senderName || "Someone"} on Convo Chat`).slice(0, 140);
         const description = String(post.text || "Open this post in Convo Chat").slice(0, 240);
         const image = safeHttpsUrl(post.imageUrl || (Array.isArray(post.imageUrls) ? post.imageUrls[0] : "") || post.thumbnailUrl);
@@ -1496,6 +1502,7 @@ ${webProfileUrl
         const dripPerHour = Math.max(0, Math.min(600, Number(payload.dripPerHour || 0)));
         const category = String(payload.category || "").trim().slice(0, 40);
         const postEverywhere = payload.postEverywhere === true;
+        const expiryMonths = [0,1,2,3].includes(Number(payload.expiryMonths)) ? Number(payload.expiryMonths) : 0;
         const profile = await firestoreGet(env, `users/${caller.sub}`).catch(() => null) || {};
         const publisher = { uid: caller.sub, name: String(profile.name || "Convo Admin").slice(0, 80), pic: String(profile.profileImageUrl || "").slice(0, 600) };
         const now = Date.now();
@@ -1504,7 +1511,8 @@ ${webProfileUrl
           try {
             const item = await buildReelQueueItem(env, url, {
               status: "queued", publishAt: now + index * intervalMs, category, postEverywhere,
-              importedBy: caller.sub, submittedBy: "", submittedByName: "", publisher
+              importedBy: caller.sub, submittedBy: "", submittedByName: "", publisher,
+              expiresAfterMonths: expiryMonths
             });
             if (!item) return { url, status: "invalid", reason: "Not a YouTube/TikTok/Vimeo/Dailymotion video link" };
             const created = await fsCreateOnly(env, `reel_import_queue/${item.id}`, item);
@@ -1578,9 +1586,27 @@ ${webProfileUrl
         // Approving may override category / postEverywhere from the admin UI.
         const merged = { ...item, id,
           category: payload.category !== undefined ? String(payload.category || "").slice(0, 40) : String(item.category || ""),
-          postEverywhere: payload.postEverywhere !== undefined ? payload.postEverywhere === true : item.postEverywhere === true };
+          postEverywhere: payload.postEverywhere !== undefined ? payload.postEverywhere === true : item.postEverywhere === true,
+          expiresAfterMonths: payload.expiryMonths !== undefined && [0,1,2,3].includes(Number(payload.expiryMonths))
+            ? Number(payload.expiryMonths) : Number(item.expiresAfterMonths || 0) };
         const outcome = await publishReelItem(env, merged, Date.now(), publisher);
         return jsonResponse({ success: true, status: outcome, id });
+      }
+
+      if (path === "/admin/reels/queue/delete") {
+        if (!(await callerCan(env, caller, "posts"))) return jsonResponse({ error: "Admin/staff (posts) only" }, 403);
+        const ids = [...new Set((Array.isArray(payload.ids) ? payload.ids : [])
+          .map(x => String(x).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80))
+          .filter(x => x.startsWith("reel_")))].slice(0, 100);
+        if (!ids.length) return jsonResponse({ error: "ids required" }, 400);
+        let deleted = 0;
+        for (const id of ids) {
+          // Post + queue doc together: frees the dedupe id for re-import.
+          await firestoreDelete(env, `posts/${id}`).catch(() => null);
+          await firestoreDelete(env, `reel_import_queue/${id}`).catch(() => null);
+          deleted++;
+        }
+        return jsonResponse({ success: true, deleted });
       }
 
       // ---- Admin power tools (v4.3.3) -------------------------------------------------
@@ -3860,7 +3886,7 @@ function reelEmbedFrameSrc(provider, id, muted, autoplay, loop) {
   switch (provider) {
     // YouTube is built by the IFrame API (host youtube-nocookie); no static src.
     case "tiktok":
-      return `https://www.tiktok.com/player/v1/${id}?autoplay=${a}&muted=${m}&loop=${l}&controls=1&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0&native_context_menu=0`;
+      return `https://www.tiktok.com/player/v1/${id}?autoplay=${a}&muted=${m}&loop=${l}&controls=0&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0&native_context_menu=0`;
     case "vimeo":
       return `https://player.vimeo.com/video/${id}?autoplay=${a}&muted=${m}&playsinline=1&loop=${l}&controls=0&title=0&byline=0&portrait=0&dnt=1`;
     case "dailymotion":
@@ -4342,7 +4368,7 @@ function reelEmbedUrl(provider, videoId) {
   if (!/^[A-Za-z0-9_-]{1,30}$/.test(videoId || "")) return "";
   switch (provider) {
     case "youtube": return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&mute=1&playsinline=1&rel=0&enablejsapi=1`;
-    case "tiktok": return `https://www.tiktok.com/player/v1/${videoId}?autoplay=1&muted=1&controls=1&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0`;
+    case "tiktok": return `https://www.tiktok.com/player/v1/${videoId}?autoplay=1&muted=1&controls=0&progress_bar=0&play_button=0&volume_control=0&fullscreen_button=0&timestamp=0&description=0&music_info=0&rel=0`;
     case "vimeo": return `https://player.vimeo.com/video/${videoId}?autoplay=1&muted=1&playsinline=1&loop=1`;
     case "dailymotion": return `https://www.dailymotion.com/embed/video/${videoId}?autoplay=1&mute=1&playsinline=1`;
     default: return "";
@@ -4419,8 +4445,16 @@ async function buildReelQueueItem(env, rawUrl, opts) {
     // for submissions (publisher null here).
     senderId: opts.publisher?.uid || "",
     senderName: opts.publisher?.name || "",
-    senderProfilePic: opts.publisher?.pic || ""
+    senderProfilePic: opts.publisher?.pic || "",
+    expiresAfterMonths: [0,1,2,3].includes(Number(opts.expiresAfterMonths)) ? Number(opts.expiresAfterMonths) : 0
   };
+}
+function reelSearchKeywords(item) {
+  const words = `${item.title || ""} ${item.authorName || ""} ${item.category || ""}`
+    .toLowerCase().split(/[^\p{L}\p{N}@#_-]+/u);
+  const tags = (Array.isArray(item.tags) ? item.tags : []).map(t => String(t).toLowerCase().replace(/^#/, ""));
+  return [...new Set([...words, ...tags].map(w => w.replace(/^[@#]/, ""))
+    .filter(w => w.length >= 2 && w.length <= 40))].slice(0, 60);
 }
 /** Create-only Firestore write: false when the doc already exists (dedupe guard). */
 async function fsCreateOnly(env, path, data) {
@@ -4469,13 +4503,18 @@ async function publishReelItem(env, item, now, publisher) {
     tags: Array.isArray(item.tags) ? item.tags : ["imported", "reel"],
     taggedUserIds: [],
     feeling: "", backgroundStyle: "glass", textAnimation: "none",
-    r2ObjectKeys: [], expiresAt: 0, mediaReactions: {},
+    r2ObjectKeys: [],
+    expiresAt: Number(item.expiresAfterMonths || 0) > 0
+      ? now + Number(item.expiresAfterMonths) * 30 * 24 * 60 * 60 * 1000 : 0,
+    searchKeywords: reelSearchKeywords(item),
+    mediaReactions: {},
     autoGenerated: false, autoPostType: ""
   };
   const created = await fsCreateOnly(env, `posts/${item.id}`, post);
   await fsPatch(env, `reel_import_queue/${item.id}`, {
     status: "published", publishedAt: now, updatedAt: now, postId: item.id,
-    category: post.category, postEverywhere: post.postEverywhere
+    category: post.category, postEverywhere: post.postEverywhere,
+    expiresAfterMonths: Number(item.expiresAfterMonths || 0)
   }).catch(() => null);
   return created ? "published" : "duplicate";
 }
@@ -4494,6 +4533,39 @@ async function dripPublishReels(env) {
     }
   } catch (_) {
     // Best-effort: items stay queued for the next cron tick / publish-now.
+  }
+}
+
+/** Cron cleanup: delete expired imported reels (post + queue doc). */
+async function expireReels(env) {
+  try {
+    const now = Date.now();
+    const { a, t } = await fsAuth(env);
+    const r = await fetch(`https://firestore.googleapis.com/v1/projects/${a.project_id}/databases/(default)/documents:runQuery`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ structuredQuery: {
+        from: [{ collectionId: "posts" }],
+        where: { compositeFilter: { op: "AND", filters: [
+          { fieldFilter: { field: { fieldPath: "expiresAt" }, op: "GREATER_THAN", value: toFV(0) } },
+          { fieldFilter: { field: { fieldPath: "expiresAt" }, op: "LESS_THAN_OR_EQUAL", value: toFV(now) } }
+        ] } },
+        limit: 50
+      } })
+    });
+    if (!r.ok) return;
+    const rows = await r.json();
+    const docs = (Array.isArray(rows) ? rows : []).filter(x => x.document).map(x => ({
+      id: String(x.document.name || "").split("/").pop(),
+      data: Object.fromEntries(Object.entries(x.document.fields || {}).map(([k, v]) => [k, fromFV(v)]))
+    }));
+    // Only imported reels: native posts may own R2 objects this path cannot clean.
+    for (const doc of docs.filter(d => d.id.startsWith("reel_")).slice(0, 25)) {
+      await firestoreDelete(env, `posts/${doc.id}`).catch(() => null);
+      await firestoreDelete(env, `reel_import_queue/${doc.id}`).catch(() => null);
+    }
+  } catch (_) {
+    // Best-effort; app-side filter hides expired reels even without cron.
   }
 }
 

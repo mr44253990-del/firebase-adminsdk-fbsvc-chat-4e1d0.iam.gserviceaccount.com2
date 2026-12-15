@@ -208,7 +208,9 @@ data class ReelQueueItem(
     val submittedByName: String = "",
     val senderId: String = "",
     val senderName: String = "",
-    val senderProfilePic: String = ""
+    val senderProfilePic: String = "",
+    /** 0 = never expires; otherwise 1/2/3 months counted from publish time. */
+    val expiresAfterMonths: Int = 0
 )
 
 data class AdminReelImportState(
@@ -4560,7 +4562,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val chatId = listOf(me.uid, target.uid).sorted().joinToString("_")
         val ref = getDatabaseInstance().getReference("chats").child(chatId).child("messages")
         val id = ref.push().key ?: UUID.randomUUID().toString()
-        val link = "https://convo-chat-companion.mr4425390.workers.dev/post/${post.id}"
+        val link = "https://convo-chat-companion.mr4425390.workers.dev/${if (post.isReel || post.provider.isNotBlank()) "reel" else "post"}/${post.id}"
         val message = Message(messageId=id,senderId=me.uid,senderName=me.name,senderUsername=me.username,text="Shared post: ${post.title.ifBlank { "Shared a post" }}\n${post.text.take(220)}\n$link",timestamp=System.currentTimeMillis(),imageUrl=post.imageUrl.takeIf{it.isNotBlank()},deliveredToRecipient=false,expiresAt=outgoingExpiryAt())
         ref.child(id).setValue(message).addOnSuccessListener { withUserFcmToken(target.uid,target.fcmToken){token->triggerFcmGatewayNotification(routed("push"),token,me.name,"Shared a Convo post",me.uid,me.profileImageUrl,"message",id)};onComplete(true) }.addOnFailureListener{onComplete(false)}
     }
@@ -5613,7 +5615,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         text: String,
         postEverywhere: Boolean = false,
         dripPerHour: Int = 0,
-        category: String = ""
+        category: String = "",
+        expiryMonths: Int = 0
     ) {
         if (!staffCan("posts")) {
             _adminReelImportState.value = _adminReelImportState.value.copy(
@@ -5650,9 +5653,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         .put("postEverywhere", postEverywhere)
                         .put("dripPerHour", dripPerHour.coerceIn(0, 600))
                         .put("category", cleanCategory)
+                        .put("expiryMonths", expiryMonths.coerceIn(0, 3))
                 )
                 if (!ok && batchIndex == 0 && isOutdatedWorkerAnswer(json)) {
-                    importAdminReelsInApp(urls, postEverywhere, cleanCategory)
+                    importAdminReelsInApp(urls, postEverywhere, cleanCategory, expiryMonths.coerceIn(0, 3))
                     return@launch
                 }
                 if (!ok) {
@@ -5696,7 +5700,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** In-app fallback for an outdated Worker: oEmbed + create-only publish, no drip. */
-    private suspend fun importAdminReelsInApp(urls: List<String>, postEverywhere: Boolean, category: String) {
+    private suspend fun importAdminReelsInApp(urls: List<String>, postEverywhere: Boolean, category: String, expiryMonths: Int = 0) {
         val me = getCurrentUserOrFallback() ?: run {
             _adminReelImportState.value = _adminReelImportState.value.copy(importing = false, message = "Not signed in.")
             return
@@ -5715,7 +5719,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 val item = buildReelQueueItemClient(
                                     url, status = "published", category = category,
                                     postEverywhere = postEverywhere, importedBy = me.uid,
-                                    submittedBy = "", submittedByName = "", publisher = me
+                                    submittedBy = "", submittedByName = "", publisher = me,
+                                    expiresAfterMonths = expiryMonths
                                 ) ?: return@async ReelImportLineResult(url, "invalid", reason = "Not a supported video link")
                                 val db = FirebaseFirestore.getInstance()
                                 val postRef = db.collection("posts").document(item.id)
@@ -5760,7 +5765,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     /** Canonicalize + oEmbed-enrich one link client-side (mirror of the Worker helper). */
     private fun buildReelQueueItemClient(
         rawUrl: String, status: String, category: String, postEverywhere: Boolean,
-        importedBy: String, submittedBy: String, submittedByName: String, publisher: User?
+        importedBy: String, submittedBy: String, submittedByName: String, publisher: User?,
+        expiresAfterMonths: Int = 0
     ): ReelQueueItem? {
         var parsed = ReelLinks.parse(rawUrl) ?: return null
         val meta = fetchReelOEmbed(parsed)
@@ -5796,7 +5802,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             createdAt = now, updatedAt = now, publishedAt = 0L,
             importedBy = importedBy, submittedBy = submittedBy, submittedByName = submittedByName,
             senderId = publisher?.uid.orEmpty(), senderName = publisher?.name.orEmpty(),
-            senderProfilePic = publisher?.profileImageUrl.orEmpty()
+            senderProfilePic = publisher?.profileImageUrl.orEmpty(),
+            expiresAfterMonths = expiresAfterMonths.coerceIn(0, 3)
         )
     }
 
@@ -5822,7 +5829,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         "publishedAt" to item.publishedAt, "importedBy" to item.importedBy,
         "submittedBy" to item.submittedBy, "submittedByName" to item.submittedByName,
         "senderId" to item.senderId, "senderName" to item.senderName,
-        "senderProfilePic" to item.senderProfilePic
+        "senderProfilePic" to item.senderProfilePic, "expiresAfterMonths" to item.expiresAfterMonths
     )
 
     /** Post doc for a queue item; publisher owns it (never the submitting user). */
@@ -5845,7 +5852,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         "reactions" to emptyMap<String, String>(), "comments" to emptyList<Map<String, Any>>(),
         "tags" to item.tags, "taggedUserIds" to emptyList<String>(),
         "feeling" to "", "backgroundStyle" to "glass", "textAnimation" to "none",
-        "r2ObjectKeys" to emptyList<String>(), "expiresAt" to 0L,
+         "r2ObjectKeys" to emptyList<String>(),
+        "expiresAt" to if (item.expiresAfterMonths > 0) now + item.expiresAfterMonths * 30L * 24 * 60 * 60 * 1000 else 0L,
+        "searchKeywords" to ReelLinks.searchKeywords(item.title, item.authorName, item.category, tags = item.tags),
         "mediaReactions" to emptyMap<String, Any>(),
         "autoGenerated" to false, "autoPostType" to ""
     )
@@ -5878,7 +5887,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         submittedByName = get("submittedByName") as? String ?: "",
         senderId = get("senderId") as? String ?: "",
         senderName = get("senderName") as? String ?: "",
-        senderProfilePic = get("senderProfilePic") as? String ?: ""
+        senderProfilePic = get("senderProfilePic") as? String ?: "",
+        expiresAfterMonths = (get("expiresAfterMonths") as? Number)?.toInt()?.coerceIn(0, 3) ?: 0
     )
 
     fun loadReelQueue() {
@@ -5908,15 +5918,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Approve a pending submission, or publish a queued item right now. */
-    fun publishReelQueueItem(item: ReelQueueItem, category: String? = null, postEverywhere: Boolean? = null) {
+    fun publishReelQueueItem(item: ReelQueueItem, category: String? = null, postEverywhere: Boolean? = null, expiryMonths: Int? = null) {
         if (!staffCan("posts")) return
         viewModelScope.launch {
             val payload = JSONObject().put("id", item.id)
             if (category != null) payload.put("category", category.take(40))
             if (postEverywhere != null) payload.put("postEverywhere", postEverywhere)
+            if (expiryMonths != null) payload.put("expiryMonths", expiryMonths.coerceIn(0, 3))
             val (ok, json) = workerPostAwait("/admin/reels/queue/publish-now", payload)
             if (!ok && isOutdatedWorkerAnswer(json)) {
-                publishReelQueueItemInApp(item, category, postEverywhere)
+                publishReelQueueItemInApp(item, category, postEverywhere, expiryMonths)
             } else if (!ok) {
                 _adminReelImportState.value = _adminReelImportState.value.copy(
                     message = "Publish failed: ${json.optString("error", "Worker request failed")}"
@@ -5927,11 +5938,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun publishReelQueueItemInApp(item: ReelQueueItem, category: String?, postEverywhere: Boolean?) {
+    private suspend fun publishReelQueueItemInApp(item: ReelQueueItem, category: String?, postEverywhere: Boolean?, expiryMonths: Int? = null) {
         val me = getCurrentUserOrFallback() ?: return
         val merged = item.copy(
             category = category ?: item.category,
-            postEverywhere = postEverywhere ?: item.postEverywhere
+            postEverywhere = postEverywhere ?: item.postEverywhere,
+            expiresAfterMonths = (expiryMonths ?: item.expiresAfterMonths).coerceIn(0, 3)
         )
         withContext(Dispatchers.IO) {
             runCatching {
@@ -5945,7 +5957,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         mapOf(
                             "status" to "published", "publishedAt" to System.currentTimeMillis(),
                             "updatedAt" to System.currentTimeMillis(), "category" to merged.category,
-                            "postEverywhere" to merged.postEverywhere
+                            "postEverywhere" to merged.postEverywhere,
+                            "expiresAfterMonths" to merged.expiresAfterMonths
                         )
                     )
                 )
@@ -5972,6 +5985,53 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             loadReelQueue()
+        }
+    }
+
+    /**
+     * Admin: delete imported links in bulk (queue doc + published post doc),
+     * which also frees the dedupe id so a link can be re-imported later.
+     */
+    fun deleteReelQueueItems(items: List<ReelQueueItem>) {
+        if (!staffCan("posts") || items.isEmpty()) return
+        val ids = items.map { it.id }.filter { it.startsWith("reel_") }.distinct().take(500)
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            var done = 0
+            for (chunk in ids.chunked(100)) {
+                val (ok, json) = workerPostAwait(
+                    "/admin/reels/queue/delete",
+                    JSONObject().put("ids", JSONArray(chunk))
+                )
+                if (ok) {
+                    done += json.optInt("deleted", chunk.size)
+                } else if (isOutdatedWorkerAnswer(json)) {
+                    // In-app fallback: staff rules allow deleting both docs.
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val db = FirebaseFirestore.getInstance()
+                            val batch = db.batch()
+                            chunk.forEach { id ->
+                                batch.delete(db.collection("posts").document(id))
+                                batch.delete(db.collection("reel_import_queue").document(id))
+                            }
+                            Tasks.await(batch.commit())
+                            chunk.forEach { id -> runCatching { cacheDao.deletePost(id) } }
+                            done += chunk.size
+                        }
+                    }
+                } else {
+                    _adminReelImportState.value = _adminReelImportState.value.copy(
+                        message = "Delete failed: ${json.optString("error", "Worker request failed")}"
+                    )
+                    break
+                }
+            }
+            _adminReelImportState.value = _adminReelImportState.value.copy(
+                message = "Deleted $done link(s) • লিংক মুছে গেছে। এখন আবার import করা যাবে।"
+            )
+            loadReelQueue()
+            loadPosts()
         }
     }
 
@@ -6223,6 +6283,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 category = doc.getString("category") ?: "",
                 submittedBy = doc.getString("submittedBy") ?: "",
                 postEverywhere = doc.getBoolean("postEverywhere") ?: true,
+                searchKeywords = (doc.get("searchKeywords") as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
                 autoGenerated = doc.getBoolean("autoGenerated") ?: false,
                 autoPostType = doc.getString("autoPostType") ?: ""
             )
@@ -6315,7 +6376,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             "sourceUrl" to "", "providerName" to "", "thumbnailUrl" to "",
             "provider" to "", "providerVideoId" to "", "embedUrl" to "",
             "authorName" to "", "authorUrl" to "", "category" to "", "submittedBy" to "",
-            "postEverywhere" to true, "autoGenerated" to false, "autoPostType" to ""
+            "postEverywhere" to true, "autoGenerated" to false, "autoPostType" to "",
+            "searchKeywords" to ReelLinks.searchKeywords(title, user.name, text, tags = tags)
         )
         FirebaseFirestore.getInstance().collection("posts").document(postId)
             .set(postMap)

@@ -1,0 +1,313 @@
+package com.example.data
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Device-local reel seen history: a reel shown once does not repeat until the pool reshuffles. */
+object ReelSeenStore {
+    private const val PREFS = "convo_reel_seen"
+    private const val KEY = "seen_ids"
+    private const val MAX = 3000
+
+    fun seenIds(context: Context): Set<String> = runCatching {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY, "[]")
+        val arr = JSONArray(raw)
+        (0 until arr.length()).map { arr.getString(it) }.toSet()
+    }.getOrDefault(emptySet())
+
+    fun markSeen(context: Context, id: String) {
+        if (id.isBlank()) return
+        val next = (listOf(id) + seenIds(context).filter { it != id }).take(MAX)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY, JSONArray(next).toString()).apply()
+    }
+
+    fun clear(context: Context) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().remove(KEY).apply()
+    }
+}
+
+data class OfflineReelItem(
+    val id: String,
+    val title: String,
+    val creator: String,
+    val thumbnailUrl: String,
+    val sourceUrl: String,
+    val localPath: String,
+    val bytes: Long,
+    val downloadedAt: Long,
+    val seenOffline: Boolean = false
+) {
+    fun toPost(): Post = Post(
+        id = id, senderName = creator.ifBlank { "Convo" }, text = title, title = title,
+        videoUrl = localPath, thumbnailUrl = thumbnailUrl, imageUrl = thumbnailUrl,
+        timestamp = downloadedAt, isReel = true, tags = listOf("offline")
+    )
+}
+
+data class OfflineProgress(
+    val downloading: Boolean = false,
+    val done: Int = 0,
+    val total: Int = 0,
+    val currentTitle: String = "",
+    val message: String = ""
+)
+
+/**
+ * Offline pack for NATIVE Convo reels only (user/admin uploaded media).
+ * TikTok/YouTube/Vimeo/Dailymotion embeds are never downloaded or re-hosted.
+ */
+object OfflineReels {
+    private const val PREFS = "convo_offline_reels"
+    const val MAX_TOTAL_BYTES = 2L * 1024 * 1024 * 1024
+    const val WORK_NAME = "convo_offline_reels_download"
+
+    private val _items = MutableStateFlow<List<OfflineReelItem>>(emptyList())
+    val items: StateFlow<List<OfflineReelItem>> = _items
+    private val _progress = MutableStateFlow(OfflineProgress())
+    val progress: StateFlow<OfflineProgress> = _progress
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun limit(context: Context): Int = prefs(context).getInt("limit", 100)
+    fun setLimit(context: Context, value: Int) =
+        prefs(context).edit().putInt("limit", value.coerceIn(10, 500)).apply()
+    fun wifiOnly(context: Context): Boolean = prefs(context).getBoolean("wifi_only", true)
+    fun setWifiOnly(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("wifi_only", value).apply()
+    fun autoRefill(context: Context): Boolean = prefs(context).getBoolean("auto_refill", true)
+    fun setAutoRefill(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean("auto_refill", value).apply()
+    fun everEnabled(context: Context): Boolean = prefs(context).getBoolean("ever_enabled", false)
+
+    fun dir(context: Context): File = File(context.filesDir, "offline_reels").apply { mkdirs() }
+    private fun indexFile(context: Context) = File(dir(context), "index.json")
+    private fun candidatesFile(context: Context) = File(dir(context), "candidates.json")
+
+    @Synchronized
+    fun load(context: Context): List<OfflineReelItem> {
+        val list = runCatching {
+            val arr = JSONArray(indexFile(context).takeIf { it.exists() }?.readText() ?: "[]")
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val path = o.optString("localPath")
+                if (path.isBlank() || !File(path).exists()) null else OfflineReelItem(
+                    id = o.optString("id"), title = o.optString("title"),
+                    creator = o.optString("creator"), thumbnailUrl = o.optString("thumbnailUrl"),
+                    sourceUrl = o.optString("sourceUrl"), localPath = path,
+                    bytes = o.optLong("bytes"), downloadedAt = o.optLong("downloadedAt"),
+                    seenOffline = o.optBoolean("seenOffline")
+                )
+            }
+        }.getOrDefault(emptyList())
+        _items.value = list
+        return list
+    }
+
+    @Synchronized
+    private fun save(context: Context, list: List<OfflineReelItem>) {
+        val arr = JSONArray()
+        list.forEach { item ->
+            arr.put(JSONObject()
+                .put("id", item.id).put("title", item.title).put("creator", item.creator)
+                .put("thumbnailUrl", item.thumbnailUrl).put("sourceUrl", item.sourceUrl)
+                .put("localPath", item.localPath).put("bytes", item.bytes)
+                .put("downloadedAt", item.downloadedAt).put("seenOffline", item.seenOffline))
+        }
+        runCatching { indexFile(context).writeText(arr.toString()) }
+        _items.value = list
+    }
+
+    fun totalBytes(context: Context): Long = load(context).sumOf { it.bytes }
+
+    fun isOnline(context: Context): Boolean = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }.getOrDefault(false)
+
+    /** Native reels only: has its own video file and is not an imported embed. */
+    fun isDownloadable(post: Post): Boolean =
+        post.isReel && post.videoUrl.startsWith("https://") && post.provider.isBlank() &&
+            !post.isEmbedReel && (post.expiresAt <= 0L || post.expiresAt > System.currentTimeMillis())
+
+    /**
+     * Queue native reels for background download up to the chosen limit.
+     * Candidates are persisted so WorkManager can continue after the app closes.
+     */
+    fun enqueue(context: Context, posts: List<Post>) {
+        val existing = load(context)
+        val room = (limit(context) - existing.size).coerceAtLeast(0)
+        if (room == 0) {
+            _progress.value = OfflineProgress(done = existing.size, total = limit(context),
+                message = "Limit full • লিমিট পূর্ণ")
+            return
+        }
+        val have = existing.map { it.id }.toSet()
+        val seen = ReelSeenStore.seenIds(context)
+        val pool = posts.filter { isDownloadable(it) && it.id !in have }
+        val candidates = (pool.filter { it.id !in seen }.shuffled() +
+            pool.filter { it.id in seen }.shuffled()).take(room)
+        if (candidates.isEmpty()) {
+            _progress.value = OfflineProgress(done = existing.size, total = limit(context),
+                message = "No native Convo reels to download yet • ডাউনলোড করার মতো নিজের reel নেই")
+            return
+        }
+        val arr = JSONArray()
+        candidates.forEach { post ->
+            arr.put(JSONObject()
+                .put("id", post.id).put("title", post.title.ifBlank { post.text }.take(200))
+                .put("creator", post.senderName).put("thumbnailUrl", post.thumbnailUrl.ifBlank { post.imageUrl })
+                .put("sourceUrl", post.videoUrl))
+        }
+        runCatching { candidatesFile(context).writeText(arr.toString()) }
+        prefs(context).edit().putBoolean("ever_enabled", true).apply()
+        _progress.value = OfflineProgress(downloading = true, done = existing.size,
+            total = existing.size + candidates.size, message = "Downloading in background…")
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(if (wifiOnly(context)) NetworkType.UNMETERED else NetworkType.CONNECTED)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WORK_NAME, ExistingWorkPolicy.REPLACE,
+            OneTimeWorkRequestBuilder<OfflineReelsWorker>().setConstraints(constraints).build()
+        )
+    }
+
+    fun pause(context: Context) {
+        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+        _progress.value = _progress.value.copy(downloading = false, message = "Paused • থামানো হয়েছে")
+    }
+
+    fun delete(context: Context, id: String) {
+        val list = load(context)
+        list.firstOrNull { it.id == id }?.let { runCatching { File(it.localPath).delete() } }
+        save(context, list.filter { it.id != id })
+    }
+
+    fun deleteAll(context: Context) {
+        pause(context)
+        load(context).forEach { runCatching { File(it.localPath).delete() } }
+        runCatching { candidatesFile(context).delete() }
+        save(context, emptyList())
+        _progress.value = OfflineProgress(message = "Offline videos removed")
+    }
+
+    fun markSeenOffline(context: Context, id: String) {
+        val list = load(context)
+        if (list.any { it.id == id && !it.seenOffline }) {
+            save(context, list.map { if (it.id == id) it.copy(seenOffline = true) else it })
+        }
+    }
+
+    /** Back online: drop watched offline copies and refill with fresh native reels. */
+    fun syncRefill(context: Context, posts: List<Post>) {
+        if (!everEnabled(context) || !autoRefill(context) || !isOnline(context)) return
+        val list = load(context)
+        val kept = list.filter { !it.seenOffline }
+        if (kept.size != list.size) {
+            list.filter { it.seenOffline }.forEach { runCatching { File(it.localPath).delete() } }
+            save(context, kept)
+        }
+        if (kept.size < limit(context)) enqueue(context, posts)
+    }
+
+    internal fun readCandidates(context: Context): List<JSONObject> = runCatching {
+        val arr = JSONArray(candidatesFile(context).takeIf { it.exists() }?.readText() ?: "[]")
+        (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+    }.getOrDefault(emptyList())
+
+    internal fun setProgress(progress: OfflineProgress) { _progress.value = progress }
+    internal fun addItem(context: Context, item: OfflineReelItem) {
+        save(context, (load(context).filter { it.id != item.id } + item))
+    }
+}
+
+class OfflineReelsWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val context = applicationContext
+        val candidates = OfflineReels.readCandidates(context)
+        val client = OkHttpClient()
+        var done = OfflineReels.load(context).size
+        val total = done + candidates.size
+        for (candidate in candidates) {
+            if (isStopped) return@withContext Result.success()
+            val id = candidate.optString("id")
+            val url = candidate.optString("sourceUrl")
+            if (id.isBlank() || !url.startsWith("https://")) continue
+            if (OfflineReels.load(context).any { it.id == id }) continue
+            if (OfflineReels.load(context).size >= OfflineReels.limit(context)) break
+            if (OfflineReels.totalBytes(context) >= OfflineReels.MAX_TOTAL_BYTES) {
+                OfflineReels.setProgress(OfflineProgress(done = done, total = total,
+                    message = "Storage limit (2 GB) reached • জায়গার লিমিট শেষ"))
+                return@withContext Result.success()
+            }
+            OfflineReels.setProgress(OfflineProgress(
+                downloading = true, done = done, total = total,
+                currentTitle = candidate.optString("title"), message = "Downloading…"))
+            val target = File(OfflineReels.dir(context), "$id.mp4")
+            val part = File(OfflineReels.dir(context), "$id.part")
+            var attempt = 0
+            var ok = false
+            while (attempt < 3 && !ok && !isStopped) {
+                attempt++
+                ok = runCatching {
+                    val builder = Request.Builder().url(url)
+                    if (part.exists() && part.length() > 0) {
+                        builder.header("Range", "bytes=${part.length()}-")
+                    }
+                    client.newCall(builder.build()).execute().use { response ->
+                        if (!response.isSuccessful && response.code != 206) error("HTTP ${response.code}")
+                        val body = response.body ?: error("Empty body")
+                        val append = response.code == 206 && part.exists()
+                        java.io.FileOutputStream(part, append).use { out ->
+                            body.byteStream().use { input -> input.copyTo(out, 64 * 1024) }
+                        }
+                    }
+                    if (part.length() < 10_000) error("File too small")
+                    if (target.exists()) target.delete()
+                    check(part.renameTo(target)) { "Rename failed" }
+                    true
+                }.getOrDefault(false)
+            }
+            if (ok) {
+                done++
+                OfflineReels.addItem(context, OfflineReelItem(
+                    id = id, title = candidate.optString("title"),
+                    creator = candidate.optString("creator"),
+                    thumbnailUrl = candidate.optString("thumbnailUrl"),
+                    sourceUrl = url, localPath = target.absolutePath,
+                    bytes = target.length(), downloadedAt = System.currentTimeMillis()
+                ))
+            }
+            OfflineReels.setProgress(OfflineProgress(
+                downloading = true, done = done, total = total,
+                currentTitle = candidate.optString("title"),
+                message = if (ok) "Downloading…" else "One video failed, continuing…"))
+        }
+        OfflineReels.setProgress(OfflineProgress(
+            downloading = false, done = OfflineReels.load(context).size,
+            total = OfflineReels.limit(context), message = "Done • শেষ হয়েছে"))
+        Result.success()
+    }
+}

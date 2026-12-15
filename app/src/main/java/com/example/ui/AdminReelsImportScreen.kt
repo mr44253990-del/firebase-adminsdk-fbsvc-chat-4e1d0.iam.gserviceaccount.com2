@@ -33,7 +33,10 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Timer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -92,6 +95,9 @@ fun AdminReelsImportScreen(viewModel: ChatViewModel, onClose: () -> Unit = {}, e
     var category by remember { mutableStateOf("") }
     var showHelp by remember { mutableStateOf(false) }
     var queueFilter by remember { mutableStateOf("pending_review") }
+    var expiryMonths by remember { mutableStateOf(0) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmDelete by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) { viewModel.loadReelQueue() }
 
@@ -224,10 +230,26 @@ https://vm.tiktok.com/ZMabc123/
                 singleLine = true, shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth()
             )
+            Spacer(Modifier.height(10.dp))
+            Text("Expiry • কতদিন থাকবে (publish থেকে গণনা, 1 মাস = 30 দিন)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text(
+                "সময় শেষ হলে server থেকে auto মুছে যাবে; app-এও expired দেখাবে না।",
+                fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(0 to "Never • কখনো নয়", 1 to "1 month", 2 to "2 months", 3 to "3 months").forEach { (months, label) ->
+                    FilterChip(
+                        selected = expiryMonths == months,
+                        onClick = { expiryMonths = months },
+                        label = { Text(label, fontSize = 11.sp) }
+                    )
+                }
+            }
         }
 
         Button(
-            onClick = { viewModel.importAdminReelsFromText(links, postEverywhere, dripPerHour.toInt(), category) },
+            onClick = { viewModel.importAdminReelsFromText(links, postEverywhere, dripPerHour.toInt(), category, expiryMonths) },
             enabled = !importState.importing && detected > 0,
             modifier = Modifier.fillMaxWidth().height(52.dp),
             shape = RoundedCornerShape(18.dp)
@@ -323,6 +345,33 @@ https://vm.tiktok.com/ZMabc123/
             }
         }
         val visibleQueue = importState.queue.filter { it.status == queueFilter }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = {
+                selectedIds = if (selectedIds.containsAll(visibleQueue.map { it.id })) emptySet()
+                else visibleQueue.map { it.id }.toSet()
+            }) { Text(if (visibleQueue.isNotEmpty() && selectedIds.containsAll(visibleQueue.map { it.id })) "Clear selection" else "Select all visible", fontSize = 12.sp) }
+            if (selectedIds.isNotEmpty()) {
+                Button(
+                    onClick = { confirmDelete = true },
+                    colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) { Text("Delete ${selectedIds.size} • মুছুন", fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+            }
+        }
+        if (confirmDelete) {
+            AlertDialog(
+                onDismissRequest = { confirmDelete = false },
+                title = { Text("${selectedIds.size}টি লিংক মুছবেন?") },
+                text = { Text("Published reel, তার like/comment সব মুছে যাবে। পরে একই লিংক আবার import করা যাবে।") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val items = importState.queue.filter { it.id in selectedIds }
+                        selectedIds = emptySet(); confirmDelete = false
+                        viewModel.deleteReelQueueItems(items)
+                    }) { Text("Delete • মুছুন", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold) }
+                },
+                dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+            )
+        }
         if (visibleQueue.isEmpty()) {
             GlassCard {
                 Text(
@@ -338,8 +387,13 @@ https://vm.tiktok.com/ZMabc123/
             visibleQueue.take(80).forEach { item ->
                 ReelQueueCard(
                     item = item,
-                    onPublish = { viewModel.publishReelQueueItem(item) },
-                    onReject = { viewModel.rejectReelQueueItem(item) }
+                    selected = item.id in selectedIds,
+                    onToggleSelect = {
+                        selectedIds = if (item.id in selectedIds) selectedIds - item.id else selectedIds + item.id
+                    },
+                    onPublish = { viewModel.publishReelQueueItem(item, expiryMonths = expiryMonths) },
+                    onReject = { viewModel.rejectReelQueueItem(item) },
+                    onDelete = { viewModel.deleteReelQueueItems(listOf(item)) }
                 )
             }
         }
@@ -382,10 +436,18 @@ private fun StatusDot(status: String) {
 }
 
 @Composable
-private fun ReelQueueCard(item: ReelQueueItem, onPublish: () -> Unit, onReject: () -> Unit) {
+private fun ReelQueueCard(
+    item: ReelQueueItem,
+    selected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
+    onPublish: () -> Unit,
+    onReject: () -> Unit,
+    onDelete: () -> Unit = {}
+) {
     val timeFormat = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.US) }
     GlassCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = selected, onCheckedChange = { onToggleSelect() })
             Box(
                 Modifier.size(54.dp, 72.dp).clip(RoundedCornerShape(14.dp))
                     .background(Brush.linearGradient(listOf(Color(0xFF241B4D), Color(0xFF7A1030)))),
@@ -425,6 +487,11 @@ private fun ReelQueueCard(item: ReelQueueItem, onPublish: () -> Unit, onReject: 
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
+                Text(
+                    if (item.expiresAfterMonths > 0) "Expiry: publish-এর ${item.expiresAfterMonths} মাস পর auto delete"
+                    else "Expiry: never • কখনো মুছবে না",
+                    fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
         if (item.status == "pending_review" || item.status == "queued" || item.status == "rejected") {
@@ -450,6 +517,10 @@ private fun ReelQueueCard(item: ReelQueueItem, onPublish: () -> Unit, onReject: 
                     }
                 }
             }
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onDelete, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+            Text("Delete link • লিংক মুছুন", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
         }
     }
 }

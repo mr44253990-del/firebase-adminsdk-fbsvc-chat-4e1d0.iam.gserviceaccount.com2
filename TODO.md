@@ -4,6 +4,31 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AG. Version 6.6.0 — instant/random reels, offline, search, admin expiry (2026-12-15)
+
+Research + agent discussion: docs/RESEARCH-2026-12-15-V66.md. Worker API 60.
+
+- **Instant/random/no-repeat:** posts load হলেই 4 native reel preload;
+  feed session-shuffle, unseen আগে, সব দেখা হলে reshuffle; seen history
+  ফোনে (prefs JSON — Room migration risk এড়াতে, destructive fallback আছে)।
+- **Offline videos:** Settings + Reels menu থেকে page; limit
+  50/100/200/400/500, WorkManager background download, Wi-Fi-only, pause,
+  2 GB cap, progress/size; offline-এ random play, online-এ seen মুছে
+  refill। শুধু native Convo reel — TikTok/YouTube embed download নয়
+  (আইনি সীমা, UI-তে বাংলায় লেখা)।
+- **Reels search:** মূল search-এ Reels filter + আলাদা search page
+  (thumbnail grid, আরও দেখাও), smart ranking, searchKeywords import/upload-এ।
+- **Pause fix:** tap = pause/play (native + embed), double-tap = like +
+  heart burst; Sound chip সরানো, clean top capsule, ছোট নিচের glass rail,
+  TikTok controls=0 (rail লুকানো ফোনে যাচাই বাকি)।
+- **Admin:** bulk select/delete link (post+queue), publish expiry
+  Never/1/2/3 মাস; expired app-এ লুকানো + landing 404 + Worker cron
+  expireReels (Cloudflare */15 trigger লাগবে)।
+- **Share:** সব পথে শুধু Convo /reel/ deep link; landing page-এ embed
+  player। Rules additive (expiresAfterMonths) — publish guide দেখো।
+- 📱 Phone retest: random/no-repeat, offline download/play/refill, search,
+  tap pause (TikTok/YouTube/native), rail overlap, share link।
+
 ## AF. Version 6.5.3 — server embed page for TikTok/YouTube reels (2026-12-15)
 
 Phone retest of 6.5.2: app fine, but TikTok/YouTube embed reels STILL black.

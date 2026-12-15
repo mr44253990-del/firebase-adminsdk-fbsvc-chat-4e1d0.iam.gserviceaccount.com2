@@ -388,8 +388,9 @@ service cloud.firestore {
           'title', 'authorName', 'authorUrl', 'thumbnailUrl', 'category', 'tags',
           'postEverywhere', 'status', 'publishAt', 'createdAt', 'updatedAt',
           'publishedAt', 'importedBy', 'submittedBy', 'submittedByName',
-          'senderId', 'senderName', 'senderProfilePic'
-        ]));
+          'senderId', 'senderName', 'senderProfilePic', 'expiresAfterMonths'
+        ])
+        && request.resource.data.get('expiresAfterMonths', 0) in [0, 1, 2, 3]);
       allow update, delete: if staffCan('posts');
     }
 

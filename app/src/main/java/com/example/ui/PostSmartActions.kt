@@ -32,10 +32,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.example.data.Post
 
-private fun postLink(post: Post) = "https://convo-chat-companion.mr4425390.workers.dev/post/${post.id}"
+private fun postLink(post: Post): String {
+    val kind = if (post.isReel || post.provider.isNotBlank()) "reel" else "post"
+    return "https://convo-chat-companion.mr4425390.workers.dev/$kind/${post.id}"
+}
 
-private fun postShareText(post: Post): String =
-    "${post.title.ifBlank { "A post from ${post.senderName}" }}\n${post.text.take(180)}\n\nOpen in Convo Chat: ${postLink(post)}".trim()
+private fun postShareText(post: Post): String {
+    val clean = (post.title.ifBlank { post.text }).replace(Regex("https?://\\S+"), "").trim().take(180)
+    return "${clean.ifBlank { "A post from ${post.senderName}" }}\n\nOpen in Convo Chat: ${postLink(post)}".trim()
+}
 
 /** Sends the text straight to one app when it is installed; returns false otherwise. */
 private fun shareTo(context: Context, packageName: String, text: String): Boolean = runCatching {

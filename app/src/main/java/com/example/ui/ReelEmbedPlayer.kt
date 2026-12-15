@@ -179,7 +179,7 @@ object ReelEmbedPlayer {
                     if (fn) w.postMessage(JSON.stringify({event:'command', func:fn, args:[]}), '*');
                   } else if (PROVIDER === 'tiktok') {
                     var t = {mute:'mute', unmute:'unMute', play:'play', pause:'pause'}[cmd];
-                    if (t) w.postMessage({type:t}, '*');
+                    if (t) w.postMessage({'x-tiktok-player':true, type:t}, '*');
                   } else if (PROVIDER === 'vimeo') {
                     if (cmd === 'mute') w.postMessage(JSON.stringify({method:'setVolume', value:0}), '*');
                     else if (cmd === 'unmute') w.postMessage(JSON.stringify({method:'setVolume', value:1}), '*');
@@ -253,7 +253,7 @@ object ReelEmbedPlayer {
                   if (fn) w.postMessage(JSON.stringify({event:'command', func:fn, args:[]}), '*');
                 } else if (provider === 'tiktok') {
                   var t = {mute:'mute', unmute:'unMute', play:'play', pause:'pause'}[cmd];
-                  if (t) w.postMessage({type:t}, '*');
+                  if (t) w.postMessage({'x-tiktok-player':true, type:t}, '*');
                 } else if (provider === 'vimeo') {
                   if (cmd === 'mute') w.postMessage(JSON.stringify({method:'setVolume', value:0}), '*');
                   else if (cmd === 'unmute') w.postMessage(JSON.stringify({method:'setVolume', value:1}), '*');
@@ -342,6 +342,8 @@ fun ReelEmbedWebView(
     active: Boolean,
     preload: Boolean,
     muted: Boolean,
+    paused: Boolean = false,
+    onPlayingChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -392,6 +394,8 @@ fun ReelEmbedWebView(
     val activeState = rememberUpdatedState(active)
     val preloadState = rememberUpdatedState(preload)
     val mutedState = rememberUpdatedState(muted)
+    val pausedState = rememberUpdatedState(paused)
+    val onPlayingChangedState = rememberUpdatedState(onPlayingChanged)
 
     fun recordDiag(entry: String) {
         diagState.value = listOf(diagState.value, entry)
@@ -408,6 +412,7 @@ fun ReelEmbedWebView(
     /** Push the current active/preload/muted desire into the loaded page. */
     fun syncDesiredState(webView: WebView) {
         when {
+            activeState.value && pausedState.value -> sendCommand(webView, "pause")
             activeState.value -> {
                 sendCommand(webView, if (mutedState.value) "mute" else "unmute")
                 sendCommand(webView, "play")
@@ -453,11 +458,13 @@ fun ReelEmbedWebView(
                 confirmedState.value = true
                 loadingState.value = false
                 failedState.value = false
+                if (type == "playing" && activeState.value && !pausedState.value) {
+                    onPlayingChangedState.value(true)
+                }
                 webViewRef.value?.let { syncDesiredState(it) }
             }
             "error" -> advanceOrFail(generation, "error-${code.ifBlank { "?" }}")
-            // "paused" / "muted": informational only; the caller owns the
-            // mute choice and the user may pause via provider controls.
+            "paused" -> if (activeState.value) onPlayingChangedState.value(false)
             else -> Unit
         }
     }
@@ -487,7 +494,7 @@ fun ReelEmbedWebView(
 
     // Active/muted/preload changes are commands, never reloads, so buffered
     // video and playback position survive mute toggles and swipes.
-    LaunchedEffect(active, muted, preload, strategy, reloadTick) {
+    LaunchedEffect(active, muted, preload, paused, strategy, reloadTick) {
         // A neighbour that exhausted the chain while preloading gets one
         // fresh chain when the user actually swipes to it, instead of
         // landing straight on the failure card. (This effect is not keyed

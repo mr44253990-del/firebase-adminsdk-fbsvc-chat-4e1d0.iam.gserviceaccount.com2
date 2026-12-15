@@ -48,9 +48,9 @@ object SmartSearch {
         val lower = field.lowercase()
         if (!lower.contains(token)) {
             if (token.length < 4) return 0
-            return if (lower.split(Regex("\\W+")).any { it.length >= 3 && closeEnough(token, it) }) 2 else 0
+            return if (lower.split(Regex("[^\\p{L}\\p{N}]+")).any { it.length >= 3 && closeEnough(token, it) }) 2 else 0
         }
-        val words = lower.split(Regex("\\W+"))
+        val words = lower.split(Regex("[^\\p{L}\\p{N}]+"))
         return when {
             words.any { it == token } -> 10
             words.any { it.startsWith(token) } -> 7
@@ -87,12 +87,35 @@ object SmartSearch {
             val s = if (query.tagOnly) {
                 score(query, post.tags.map { it to 5 })
             } else {
-                score(query, listOf(post.title to 4, post.text to 2, post.feeling to 2, post.senderName to 2) + post.tags.map { it to 5 })
+                score(query, listOf(post.title to 4, post.text to 2, post.feeling to 2, post.senderName to 2, post.authorName to 3, post.category to 3) + post.tags.map { it to 5 } + post.searchKeywords.map { it to 2 })
             }
             if (s == 0) null else {
                 val ageDays = ((now - post.timestamp) / 86_400_000L).coerceAtLeast(0L)
                 val recency = (10 - ageDays).coerceAtLeast(0L).toInt()
                 val popularity = (post.reactions.size + post.comments.size).coerceAtMost(20) / 4
+                post to (s + recency + popularity)
+            }
+        }.sortedByDescending { it.second }.map { it.first }
+    }
+
+    /** Reels ranking: title/tag/creator/category/keywords, exact > prefix > contains. */
+    fun rankReels(query: Query, reels: List<Post>, now: Long = System.currentTimeMillis()): List<Post> {
+        if (query.peopleOnly) return emptyList()
+        return reels.mapNotNull { post ->
+            val fields = if (query.tagOnly) {
+                post.tags.map { it to 6 } + post.searchKeywords.map { it to 3 }
+            } else {
+                listOf(
+                    post.title to 5, post.authorName to 4, post.senderName to 3,
+                    post.category to 4, post.providerName to 2, post.text to 2
+                ) + post.tags.map { it to 6 } + post.searchKeywords.map { it to 3 }
+            }
+            val s = score(query, fields)
+            if (s == 0) null else {
+                val ageDays = ((now - post.timestamp) / 86_400_000L).coerceAtLeast(0L)
+                val recency = (14 - ageDays).coerceAtLeast(0L).toInt()
+                val popularity = ((post.reactions.size * 2 + post.comments.size * 3 + post.viewsCount / 20)
+                    .coerceAtMost(40)) / 2
                 post to (s + recency + popularity)
             }
         }.sortedByDescending { it.second }.map { it.first }
