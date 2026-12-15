@@ -228,11 +228,11 @@ fun PostComposerScreen(viewModel: ChatViewModel, onBack: () -> Unit, onPublished
                                 onComplete = { postId ->
                                     publishing = false
                                     if (postId.isNullOrBlank()) {
-                                        Toast.makeText(context, tr("Post failed — check your connection and try again"), Toast.LENGTH_LONG).show()
+                                        Toast.makeText(context, trNow("Post failed — check your connection and try again"), Toast.LENGTH_LONG).show()
                                     } else {
                                         draftPrefs.edit().clear().apply()
                                         if (!privatePost) viewModel.notifyMentionedUsers(text, postId, "in a post")
-                                        Toast.makeText(context, if (privatePost) tr("Posted — only you can see it") else tr("Posted publicly — everyone can see it"), Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(context, if (privatePost) trNow("Posted — only you can see it") else trNow("Posted publicly — everyone can see it"), Toast.LENGTH_SHORT).show()
                                         if (privatePost) onPublished() else publishedPostId = postId
                                     }
                                 },
