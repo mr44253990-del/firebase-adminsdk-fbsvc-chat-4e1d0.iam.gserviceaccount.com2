@@ -1738,8 +1738,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun revokePremium(uid: String, onComplete: (Boolean) -> Unit = {}) {
         val admin = FirebaseAuth.getInstance().currentUser ?: return onComplete(false)
         if (!staffCan("premium")) return onComplete(false)
-        FirebaseFirestore.getInstance().collection("users").document(uid).update(mapOf("isPremium" to false, "premiumPlan" to "", "premiumUntil" to 0L, "premiumSource" to "revoked"))
         com.example.data.PublicProfile.syncFields(uid, mapOf("isPremium" to false, "premiumPlan" to "", "premiumUntil" to 0L))
+        FirebaseFirestore.getInstance().collection("users").document(uid).update(mapOf("isPremium" to false, "premiumPlan" to "", "premiumUntil" to 0L, "premiumSource" to "revoked"))
             .addOnSuccessListener { createActivityNotification(uid, "premium_revoked", uid, "Your Premium access was cancelled by ADMIN RAKIB"); onComplete(true) }.addOnFailureListener { onComplete(false) }
     }
 
