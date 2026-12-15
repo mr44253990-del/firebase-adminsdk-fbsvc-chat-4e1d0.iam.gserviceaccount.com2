@@ -98,7 +98,7 @@ dependencies {
   implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
   // v6.9.0 scan OCR ("Copy text" in the pre-send sheet). Latin/English script only —
   // ML Kit has no Bengali recognizer. Unbundled: the model comes via Play services.
-  implementation("com.google.android.gms:play-services-mlkit-text-recognition:16.0.1")
+  implementation("com.google.mlkit:text-recognition:16.0.1")
   implementation(libs.zxing.core)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
