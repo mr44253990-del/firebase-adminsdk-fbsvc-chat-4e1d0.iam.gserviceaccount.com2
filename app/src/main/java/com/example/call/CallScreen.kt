@@ -217,6 +217,8 @@ fun CallScreen(
     val view = LocalView.current
     val callSkinId by CallSkinPreferences.selectedId.collectAsState()
     val state by CallEngine.state.collectAsState()
+    val audioLevels by CallEngine.audioLevels.collectAsState()
+    val reduceMotion = com.example.ui.rememberReduceMotion()
     LaunchedEffect(context.applicationContext) { CallHistory.ensureStarted(context); CallSkinPreferences.load(context) }
     val callPalette = CallSkinPreferences.palette(callSkinId)
     val effectiveVideo = video || state.video
@@ -575,7 +577,7 @@ fun CallScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     if (!accepted && incoming) { IncomingCallTypeChip(effectiveVideo, callPalette.accent); Spacer(Modifier.height(10.dp)) }
                     if (!accepted && incoming) IncomingCallerAvatar(remoteImage, remoteName, callPalette.accent)
-                    else CallAvatarAura(remoteImage, remoteName, callPalette.accent, state.status, state.muted)
+                    else CallAvatarAura(remoteImage, remoteName, callPalette.accent, state.status, state.muted, levels = audioLevels, reduceMotion = reduceMotion)
                     Spacer(Modifier.height(6.dp))
                     val nameSize = if (remoteName.length > 13) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.headlineMedium
                     Text(
@@ -599,10 +601,17 @@ fun CallScreen(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
             )
             }
-            // Live voice waveform under the status (calm while muted or still connecting).
+            // Live voice waveform under the status: real measured amplitude (v7.2),
+            // with a You / them speaking legend. Calm while muted or still connecting.
             if (!effectiveVideo && (accepted || !incoming)) {
                 Spacer(Modifier.height(8.dp))
-                com.example.ui.LiquidWaveform(lines = true, active = state.status == "connected" && !state.muted)
+                VoiceLevelWaveform(
+                    levels = if (state.status == "connected") audioLevels else CallAudioLevels(),
+                    muted = state.muted,
+                    remoteName = remoteName,
+                    accent = callPalette.accent,
+                    reduceMotion = reduceMotion
+                )
             }
             Spacer(Modifier.weight(1f))
             if (!accepted && incoming) {
@@ -756,6 +765,27 @@ fun CallScreen(
                     Spacer(Modifier.width(5.dp))
                     Text("Encrypted media (WebRTC DTLS-SRTP) • Cloudflare TURN", color = callPalette.accent.copy(.6f), style = MaterialTheme.typography.labelSmall)
                 }
+            }
+        }
+        // Video + controls hidden: a small speaking pill (real amplitude) so it is
+        // still obvious who is talking; disappears in silence.
+        AnimatedVisibility(
+            visible = accepted && effectiveVideo && !controlsVisible && audioLevels.remoteSpeaking,
+            modifier = Modifier.align(Alignment.BottomStart),
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(140))
+        ) {
+            Row(
+                Modifier.windowInsetsPadding(WindowInsets.navigationBars)
+                    .padding(start = 16.dp, bottom = 22.dp).clip(CircleShape)
+                    .background(Color.Black.copy(alpha = .55f))
+                    .border(1.dp, callPalette.accent.copy(alpha = .55f), CircleShape)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(Modifier.size(8.dp).clip(CircleShape).background(callPalette.accent))
+                Spacer(Modifier.width(7.dp))
+                Text(remoteName, color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, maxLines = 1)
             }
         }
         // Hang-up is never unreachable: with controls hidden (tap to hide), a small End

@@ -4,6 +4,19 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AL. Version 7.2.0 — Reels redesign, audio cache, call amplitude, notification fix (2026-12-16)
+
+Worker API 64. Rakib reference screenshot + English spec: unified nav, clean reels, no side rail.
+
+- **Reels:** same floating glass capsule on Reels (tab 6, Reels active, dark tint over video), header Search pill/filter/lock/shield/bell/avatar all functional, For You/Following segmented (Following = followed Convo creators, honest empty state), side rail removed, double-tap heart effect only (no like sent/saved), comment/share/save/download in top-right ⋮, creator avatar/name/verified/Follow/caption See more above nav.
+- **Pause/sound:** centre tap now toggles (overlay was left-45% so provider paused + auto-resume undid it); embed volume bridge command sets 100% after unmute, audio focus, optional +6dB loudness boost. Provider seek/volume no longer tappable (menu instead).
+- **Algorithm:** on-device signals (watch/completion/rewatch/skip/save/share/comment/follow/not-interested), creator+tag affinity 7-day decay, freshness/diversity/no-repeat, frozen session order.
+- **Audio:** cache-first (memory+disk JSON, silent background refresh, offline cached, search cache), +Free Music Archive/Musopen/Netlabels keyless CC (ccMixter rejected: mp3 403; Pixabay/Bensound no official audio API), progressive parallel fetch, liquid-glass search/now-playing, flat rows.
+- **Call:** real amplitude from WebRTC stats (local media-source + remote inbound-rtp), equalizer ring/waveform/speaking pill/group tile levels, fake sine removed, reduce-motion safe.
+- **Notification root causes fixed:** session-restore never re-registered FCM token; 12s blocking presence write before notify; Worker kept dead token forever (now newest copy, dead-token delete+retry+self-heal, TTL); group push wrong channel/generic body; stale open-chat marker. Data-only high-priority kept (app-lock privacy).
+- **Chat like:** centre overlay removed, anchored mini-burst at bubble corner (group overlay still old).
+- Embed local save still legally excluded — offline bookmark + native download. 📱 Phone retest: nav/header/tabs, centre pause, double-tap, sound, audio cache reopen, call loud/quiet, notification after reinstall, chat like.
+
 ## AK. Version 7.1.0 — comment/like fix, top ⋮, download fix, design polish, AI voice (2026-12-15)
 
 Worker API 63. Rakib report: comment box click does nothing, download not working, ⋮ to top, overnight design, AI call if possible.

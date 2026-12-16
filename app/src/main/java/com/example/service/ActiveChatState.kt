@@ -24,8 +24,11 @@ object ActiveChatState {
     /** True while any Convo Chat activity is started (visible). */
     @Volatile var appVisible: Boolean = false
 
-    fun isViewingPeer(uid: String?): Boolean = !uid.isNullOrBlank() && uid == openPeerUid
-    fun isViewingGroup(groupId: String?): Boolean = !groupId.isNullOrBlank() && groupId == openGroupId
+    // appVisible is required too: if a pause callback is ever missed (multi-window,
+    // OEM lifecycle quirks), a stale open-chat marker must not silently swallow
+    // notifications while the app is in the background.
+    fun isViewingPeer(uid: String?): Boolean = appVisible && !uid.isNullOrBlank() && uid == openPeerUid
+    fun isViewingGroup(groupId: String?): Boolean = appVisible && !groupId.isNullOrBlank() && groupId == openGroupId
 
     internal fun setPeer(uid: String?) { openPeerUid = uid }
     internal fun setGroup(id: String?) { openGroupId = id }

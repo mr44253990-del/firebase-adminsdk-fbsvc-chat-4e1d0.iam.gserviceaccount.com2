@@ -75,6 +75,41 @@ object GroupCallEngine {
 
     private val _state = MutableStateFlow(GroupCallState())
     val state: StateFlow<GroupCallState> = _state
+
+    /** Real per-participant voice amplitude (v7.2): uid -> display level 0..1.
+     *  The local user is keyed by their own uid. Sampled from WebRTC stats. */
+    private val _audioLevels = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val audioLevels: StateFlow<Map<String, Float>> = _audioLevels
+    private var levelPolling = false
+    private val levelPoll = object : Runnable {
+        override fun run() {
+            if (!levelPolling) return
+            if (peers.isEmpty() || isClosing) { levelPolling = false; _audioLevels.value = emptyMap(); return }
+            peers.values.forEach { slot ->
+                runCatching {
+                    slot.peer.getStats(RTCStatsCollectorCallback { report ->
+                        val (local, remote) = CallAudioLevelMeter.fromReport(report)
+                        val prev = _audioLevels.value
+                        val next = prev.toMutableMap()
+                        next[slot.uid] = CallAudioLevelMeter.smooth(prev[slot.uid] ?: 0f, remote)
+                        if (myUid.isNotBlank()) {
+                            next[myUid] = if (_state.value.muted) 0f
+                                else CallAudioLevelMeter.smooth(prev[myUid] ?: 0f, local)
+                        }
+                        _audioLevels.value = next
+                    })
+                }
+            }
+            // 4 samples/s per peer keeps a mesh call cheap on a HOT 40.
+            mainHandler.postDelayed(this, 250L)
+        }
+    }
+
+    private fun startLevelPolling() {
+        if (levelPolling) return
+        levelPolling = true
+        mainHandler.post(levelPoll)
+    }
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private data class PeerSlot(
@@ -424,6 +459,7 @@ object GroupCallEngine {
             pc.addTrack(track, listOf("group"))
         }
         peers[remoteUid] = PeerSlot(remoteUid, pc)
+        startLevelPolling()
         pendingRemoteTracks.remove(remoteUid)?.let { track -> attachRemoteVideo(remoteUid, track) }
         if (offerer) pc.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription) {
@@ -1019,6 +1055,9 @@ object GroupCallEngine {
     private fun cleanup(finalStatus: String) {
         if (isClosing) return
         isClosing = true
+        levelPolling = false
+        mainHandler.removeCallbacks(levelPoll)
+        _audioLevels.value = emptyMap()
         roomRef?.child("participants")?.child(myUid)?.removeValue()
         participantsListener?.let { roomRef?.child("participants")?.removeEventListener(it) }
         signalListener?.let { roomRef?.child("signals")?.child(myUid)?.removeEventListener(it) }

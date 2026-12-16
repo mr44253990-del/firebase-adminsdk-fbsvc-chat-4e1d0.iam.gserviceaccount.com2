@@ -27,6 +27,20 @@ object NotificationAvatarCache {
 
     private fun dir(context: Context) = File(context.cacheDir, "notif_avatars").apply { mkdirs() }
 
+    /**
+     * Disk-cache-only lookup (no network): message notifications post instantly with
+     * this (or an initials badge) instead of waiting seconds for an avatar download.
+     * Call [load] afterwards in the background to warm the cache for next time.
+     */
+    fun loadCachedOnly(context: Context, senderId: String, url: String): Bitmap? {
+        val photo = url.trim()
+        if (photo.startsWith("http")) {
+            val file = File(dir(context), "${senderId.ifBlank { "x" }.take(64)}_${photo.hashCode().toUInt()}.png")
+            if (file.exists()) BitmapFactory.decodeFile(file.path)?.let { return it }
+        }
+        return latestFor(context, senderId)
+    }
+
     /** Blocking — call from FirebaseMessagingService.onMessageReceived (worker thread) only. */
     fun load(context: Context, senderId: String, url: String): Bitmap? {
         var photo = url.trim()

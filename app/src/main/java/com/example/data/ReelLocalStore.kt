@@ -53,10 +53,12 @@ data class OfflineReelItem(
     val localPath: String,
     val bytes: Long,
     val downloadedAt: Long,
-    val seenOffline: Boolean = false
+    val seenOffline: Boolean = false,
+    /** Original Convo creator uid, so the Following feed works offline too. */
+    val senderId: String = ""
 ) {
     fun toPost(): Post = Post(
-        id = id, senderName = creator.ifBlank { "Convo" }, text = title, title = title,
+        id = id, senderId = senderId, senderName = creator.ifBlank { "Convo" }, text = title, title = title,
         videoUrl = localPath, thumbnailUrl = thumbnailUrl, imageUrl = thumbnailUrl,
         timestamp = downloadedAt, isReel = true, tags = listOf("offline")
     )
@@ -116,7 +118,8 @@ object OfflineReels {
                     creator = o.optString("creator"), thumbnailUrl = o.optString("thumbnailUrl"),
                     sourceUrl = o.optString("sourceUrl"), localPath = path,
                     bytes = o.optLong("bytes"), downloadedAt = o.optLong("downloadedAt"),
-                    seenOffline = o.optBoolean("seenOffline")
+                    seenOffline = o.optBoolean("seenOffline"),
+                    senderId = o.optString("senderId")
                 )
             }
         }.getOrDefault(emptyList())
@@ -132,7 +135,7 @@ object OfflineReels {
                 .put("id", item.id).put("title", item.title).put("creator", item.creator)
                 .put("thumbnailUrl", item.thumbnailUrl).put("sourceUrl", item.sourceUrl)
                 .put("localPath", item.localPath).put("bytes", item.bytes)
-                .put("downloadedAt", item.downloadedAt).put("seenOffline", item.seenOffline))
+                .put("downloadedAt", item.downloadedAt).put("seenOffline", item.seenOffline).put("senderId", item.senderId))
         }
         runCatching { indexFile(context).writeText(arr.toString()) }
         _items.value = list
@@ -174,7 +177,7 @@ object OfflineReels {
         if (totalBytes(context) >= MAX_TOTAL_BYTES) return "Storage limit (2 GB) শেষ — Offline videos থেকে কিছু মুছুন।"
         val merged = (readCandidates(context).filter { it.optString("id") != post.id } + JSONObject()
             .put("id", post.id).put("title", post.title.ifBlank { post.text }.take(200))
-            .put("creator", post.senderName).put("thumbnailUrl", post.thumbnailUrl.ifBlank { post.imageUrl })
+            .put("creator", post.senderName).put("senderId", post.senderId).put("thumbnailUrl", post.thumbnailUrl.ifBlank { post.imageUrl })
             .put("sourceUrl", post.videoUrl))
         val arr = JSONArray(); merged.forEach { arr.put(it) }
         runCatching { candidatesFile(context).writeText(arr.toString()) }
@@ -222,7 +225,7 @@ object OfflineReels {
         candidates.forEach { post ->
             arr.put(JSONObject()
                 .put("id", post.id).put("title", post.title.ifBlank { post.text }.take(200))
-                .put("creator", post.senderName).put("thumbnailUrl", post.thumbnailUrl.ifBlank { post.imageUrl })
+                .put("creator", post.senderName).put("senderId", post.senderId).put("thumbnailUrl", post.thumbnailUrl.ifBlank { post.imageUrl })
                 .put("sourceUrl", post.videoUrl))
         }
         runCatching { candidatesFile(context).writeText(arr.toString()) }
@@ -372,7 +375,8 @@ class OfflineReelsWorker(
                     creator = candidate.optString("creator"),
                     thumbnailUrl = candidate.optString("thumbnailUrl"),
                     sourceUrl = url, localPath = target.absolutePath,
-                    bytes = target.length(), downloadedAt = System.currentTimeMillis()
+                    bytes = target.length(), downloadedAt = System.currentTimeMillis(),
+                    senderId = candidate.optString("senderId")
                 ))
             }
             if (!ok) { failedCount++; failedCandidates.add(candidate) }
@@ -415,5 +419,217 @@ private fun exportToGallery(context: Context, file: File, title: String) {
         context.contentResolver.openOutputStream(uri)?.use { out ->
             file.inputStream().use { it.copyTo(out, 64 * 1024) }
         }
+    }
+}
+
+/**
+ * On-device For You ranking signals (v7.2). Everything stays on the phone:
+ * watch time / completion / rewatch / quick-skip per reel, plus decayed
+ * creator and tag affinity learned from those watches and from explicit
+ * actions (save, share, comment, follow, not-interested). Double-tap heart
+ * is visual only and is deliberately never recorded here.
+ *
+ * Ranking = creator affinity + tag affinity + freshness + mild popularity
+ * + unseen bonus - repeat penalty + small seeded jitter, then a greedy
+ * diversity pass so the same creator/provider does not run back-to-back.
+ * The caller freezes the resulting order for the session; new reels are
+ * appended, never inserted, so the feed never jumps under the user.
+ */
+object ReelSignalStore {
+    private const val PREFS = "convo_reel_signals"
+    private const val HALF_LIFE_DAYS = 7.0
+    private const val MAX_REEL_STATS = 800
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun creatorKey(post: Post): String = when {
+        post.senderId.isNotBlank() -> "u:" + post.senderId
+        post.authorName.isNotBlank() -> "a:" + post.authorName.lowercase().trim()
+        post.provider.isNotBlank() -> "p:" + post.provider.lowercase()
+        else -> "n:" + post.senderName.lowercase().trim()
+    }
+
+    private fun tagKeys(post: Post): List<String> =
+        (post.tags + listOf(post.category, post.provider))
+            .map { it.lowercase().trim().removePrefix("#") }
+            .filter { it.isNotBlank() }.distinct().take(8)
+
+    private fun readMap(context: Context, key: String): MutableMap<String, Double> =
+        runCatching {
+            val obj = JSONObject(prefs(context).getString(key, "{}") ?: "{}")
+            val out = mutableMapOf<String, Double>()
+            obj.keys().forEach { k -> out[k] = obj.optDouble(k, 0.0) }
+            out
+        }.getOrDefault(mutableMapOf())
+
+    private fun writeMap(context: Context, key: String, map: Map<String, Double>) {
+        val obj = JSONObject()
+        map.entries.filter { kotlin.math.abs(it.value) >= 0.01 }
+            .sortedByDescending { kotlin.math.abs(it.value) }.take(300)
+            .forEach { obj.put(it.key, it.value) }
+        prefs(context).edit().putString(key, obj.toString()).apply()
+    }
+
+    /** Apply time decay once per load so old taste fades (7-day half-life). */
+    @Synchronized
+    private fun decayed(context: Context, key: String): MutableMap<String, Double> {
+        val map = readMap(context, key)
+        val now = System.currentTimeMillis()
+        val last = prefs(context).getLong("decay_ts_$key", 0L)
+        if (last > 0L && now > last) {
+            val days = (now - last) / 86_400_000.0
+            if (days >= 0.25) {
+                val factor = Math.pow(0.5, days / HALF_LIFE_DAYS)
+                map.keys.toList().forEach { k -> map[k] = (map[k] ?: 0.0) * factor }
+                writeMap(context, key, map)
+                prefs(context).edit().putLong("decay_ts_$key", now).apply()
+            }
+        } else if (last == 0L) {
+            prefs(context).edit().putLong("decay_ts_$key", now).apply()
+        }
+        return map
+    }
+
+    private data class ReelStat(
+        var watches: Int = 0, var watchMs: Long = 0L,
+        var completions: Int = 0, var skips: Int = 0, var lastTs: Long = 0L
+    )
+
+    private fun readStats(context: Context): MutableMap<String, ReelStat> = runCatching {
+        val obj = JSONObject(prefs(context).getString("reel_stats", "{}") ?: "{}")
+        val out = mutableMapOf<String, ReelStat>()
+        obj.keys().forEach { id ->
+            val a = obj.optJSONArray(id) ?: return@forEach
+            out[id] = ReelStat(
+                watches = a.optInt(0), watchMs = a.optLong(1),
+                completions = a.optInt(2), skips = a.optInt(3), lastTs = a.optLong(4)
+            )
+        }
+        out
+    }.getOrDefault(mutableMapOf())
+
+    private fun writeStats(context: Context, stats: Map<String, ReelStat>) {
+        val obj = JSONObject()
+        stats.entries.sortedByDescending { it.value.lastTs }.take(MAX_REEL_STATS)
+            .forEach { (id, st) ->
+                obj.put(id, JSONArray()
+                    .put(st.watches).put(st.watchMs).put(st.completions)
+                    .put(st.skips).put(st.lastTs))
+            }
+        prefs(context).edit().putString("reel_stats", obj.toString()).apply()
+    }
+
+    private fun bumpAffinity(context: Context, post: Post, weight: Double) {
+        if (weight == 0.0) return
+        val creators = decayed(context, "creator_aff")
+        val ck = creatorKey(post)
+        creators[ck] = ((creators[ck] ?: 0.0) + weight).coerceIn(-3.0, 5.0)
+        writeMap(context, "creator_aff", creators)
+        val tags = decayed(context, "tag_aff")
+        tagKeys(post).forEach { t ->
+            tags[t] = ((tags[t] ?: 0.0) + weight * 0.6).coerceIn(-2.0, 4.0)
+        }
+        writeMap(context, "tag_aff", tags)
+    }
+
+    /**
+     * One finished viewing (user swiped away or left the feed).
+     * Quick skip (<2.5s, not completed) is a negative signal; longer watch,
+     * completion and rewatch are increasingly positive.
+     */
+    @Synchronized
+    fun recordWatch(
+        context: Context, post: Post, watchMs: Long,
+        completed: Boolean, rewatch: Boolean
+    ) {
+        if (post.id.isBlank() || watchMs < 400L) return
+        val stats = readStats(context)
+        val st = stats.getOrPut(post.id) { ReelStat() }
+        st.watches += 1
+        st.watchMs += watchMs
+        if (completed) st.completions += 1
+        val skipped = !completed && watchMs < 2_500L
+        if (skipped) st.skips += 1
+        st.lastTs = System.currentTimeMillis()
+        writeStats(context, stats)
+        val weight = when {
+            skipped -> -0.6
+            completed && watchMs >= 6_000L -> 1.4
+            completed -> 1.0
+            watchMs >= 15_000L -> 0.9
+            watchMs >= 6_000L -> 0.5
+            else -> 0.15
+        } + if (rewatch && !skipped) 0.7 else 0.0
+        bumpAffinity(context, post, weight)
+    }
+
+    /** Explicit action: save/share/comment/follow (+) or not-interested (-). */
+    @Synchronized
+    fun recordInteraction(context: Context, post: Post, weight: Double) {
+        if (post.id.isBlank()) return
+        bumpAffinity(context, post, weight.coerceIn(-2.5, 2.5))
+    }
+
+    @Synchronized
+    fun reset(context: Context) {
+        prefs(context).edit().clear().apply()
+    }
+
+    /**
+     * Rank [posts] for a fresh For You session. [seenIds] keeps the
+     * no-repeat rule: unseen reels get a strong bonus and already-watched
+     * ones sink, but affinity can still surface a loved creator again
+     * after the unseen pool. Deterministic for a given [seed].
+     */
+    @Synchronized
+    fun rank(
+        context: Context, posts: List<Post>, seed: Long, seenIds: Set<String>
+    ): List<Post> {
+        if (posts.size <= 1) return posts
+        val creators = decayed(context, "creator_aff")
+        val tags = decayed(context, "tag_aff")
+        val stats = readStats(context)
+        val now = System.currentTimeMillis()
+        fun score(post: Post): Double {
+            val creatorAff = creators[creatorKey(post)] ?: 0.0
+            val tagList = tagKeys(post)
+            val tagAff = if (tagList.isEmpty()) 0.0
+                else tagList.sumOf { tags[it] ?: 0.0 } / tagList.size
+            val ageDays = if (post.timestamp > 0L)
+                ((now - post.timestamp).coerceAtLeast(0L)) / 86_400_000.0 else 30.0
+            val freshness = 1.2 * Math.exp(-ageDays / 10.0)
+            val popularity = (0.25 * kotlin.math.log10(
+                1.0 + post.reactions.size + 2.0 * post.comments.size + post.viewsCount / 50.0
+            )).coerceAtMost(0.8)
+            val st = stats[post.id]
+            val repeatPenalty = if (st == null) 0.0
+                else minOf(st.watches, 5) * 0.3 + minOf(st.skips, 3) * 0.25
+            val seenTerm = if (post.id in seenIds) -1.5 else 2.0
+            // Small seeded jitter: equal reels shuffle, strong signals win.
+            val jitter = (kotlin.math.abs(
+                (post.id.hashCode().toLong() * 31L + seed) % 1000L
+            ) / 1000.0) * 0.6
+            return creatorAff * 1.4 + tagAff * 0.9 + freshness + popularity +
+                seenTerm - repeatPenalty + jitter
+        }
+        val remaining = posts.map { it to score(it) }.toMutableList()
+        val out = mutableListOf<Post>()
+        while (remaining.isNotEmpty()) {
+            val prev = out.lastOrNull()
+            val recentCreators = out.takeLast(3).map { creatorKey(it) }.toSet()
+            val best = remaining.maxByOrNull { (post, base) ->
+                var adjusted = base
+                if (prev != null && creatorKey(post) == creatorKey(prev)) adjusted -= 0.9
+                else if (creatorKey(post) in recentCreators) adjusted -= 0.45
+                if (prev != null && post.provider.isNotBlank() &&
+                    post.provider.equals(prev.provider, ignoreCase = true)
+                ) adjusted -= 0.35
+                adjusted
+            } ?: break
+            remaining.remove(best)
+            out.add(best.first)
+        }
+        return out
     }
 }

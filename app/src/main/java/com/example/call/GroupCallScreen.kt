@@ -80,6 +80,8 @@ fun GroupCallScreen(
     val context = LocalContext.current
     val callSkinId by CallSkinPreferences.selectedId.collectAsState()
     val state by GroupCallEngine.state.collectAsState()
+    val audioLevels by GroupCallEngine.audioLevels.collectAsState()
+    val reduceMotion = com.example.ui.rememberReduceMotion()
     LaunchedEffect(context.applicationContext) { CallSkinPreferences.load(context) }
     val callPalette = CallSkinPreferences.palette(callSkinId)
     var permissionResult by remember { mutableStateOf<Map<String, Boolean>?>(null) }
@@ -610,6 +612,8 @@ fun GroupCallScreen(
                             name = if (state.handRaised) "✋ You" else "You",
                             connected = state.status == "connected" || state.status == "reconnecting",
                             muted = state.muted,
+                            audioLevel = audioLevels[localUid] ?: 0f,
+                            reduceMotion = reduceMotion,
                             cameraOff = state.cameraOff || !state.video,
                             isHost = false,
                             onMute = {},
@@ -631,6 +635,8 @@ fun GroupCallScreen(
                             accent = callPalette.accent,
                             connected = participant.connected,
                             muted = participant.muted || participant.hostMuted,
+                            audioLevel = audioLevels[participant.uid] ?: 0f,
+                            reduceMotion = reduceMotion,
                             cameraOff = !participant.video,
                             isHost = isHost,
                             onMute = { GroupCallEngine.hostMuteParticipant(participant.uid, !participant.hostMuted) },
@@ -654,6 +660,8 @@ fun GroupCallScreen(
                             name = if (state.handRaised) "✋ You" else "You",
                             connected = state.status == "connected" || state.status == "reconnecting",
                             muted = state.muted,
+                            audioLevel = audioLevels[localUid] ?: 0f,
+                            reduceMotion = reduceMotion,
                             cameraOff = state.cameraOff || !state.video,
                             isHost = false,
                             onMute = {},
@@ -676,6 +684,8 @@ fun GroupCallScreen(
                             accent = callPalette.accent,
                             connected = focused.connected,
                             muted = focused.muted || focused.hostMuted,
+                            audioLevel = audioLevels[focused.uid] ?: 0f,
+                            reduceMotion = reduceMotion,
                             cameraOff = !focused.video,
                             isHost = isHost,
                             onMute = { GroupCallEngine.hostMuteParticipant(focused.uid, !focused.hostMuted) },
@@ -700,6 +710,8 @@ fun GroupCallScreen(
                         name = if (state.handRaised) "✋ You" else "You",
                         connected = state.status == "connected" || state.status == "reconnecting",
                         muted = state.muted,
+                        audioLevel = audioLevels[localUid] ?: 0f,
+                        reduceMotion = reduceMotion,
                         cameraOff = state.cameraOff || !state.video,
                         isHost = false,
                         onMute = {},
@@ -721,6 +733,8 @@ fun GroupCallScreen(
                             accent = callPalette.accent,
                             connected = participant.connected,
                             muted = participant.muted || participant.hostMuted,
+                            audioLevel = audioLevels[participant.uid] ?: 0f,
+                            reduceMotion = reduceMotion,
                             cameraOff = !participant.video,
                             isHost = isHost,
                             onMute = { GroupCallEngine.hostMuteParticipant(participant.uid, !participant.hostMuted) },
@@ -783,6 +797,8 @@ private fun CallVideoTile(
     accent: Color = Color(0xFF7C4DFF),
     connected: Boolean,
     muted: Boolean,
+    audioLevel: Float = 0f,
+    reduceMotion: Boolean = false,
     cameraOff: Boolean,
     isHost: Boolean,
     onMute: () -> Unit,
@@ -793,13 +809,19 @@ private fun CallVideoTile(
     val hue = remember(name) { ((name.hashCode() and 0x7fffffff) % 360).toFloat() }
     val c1 = Color.hsv(hue, .55f, .55f)
     val c2 = Color.hsv((hue + 48f) % 360f, .65f, .28f)
-    val pulse = rememberInfiniteTransition(label = "tile")
-    val ring by pulse.animateFloat(1f, 1.18f, infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "ring")
+    // Speaking ring follows the real voice amplitude (v7.2), not a fake pulse:
+    // silent = no ring, loud = wide bright ring. Reduce-motion keeps it static.
+    val level by androidx.compose.animation.core.animateFloatAsState(
+        if (muted) 0f else audioLevel,
+        androidx.compose.animation.core.tween(160, easing = androidx.compose.animation.core.LinearEasing),
+        label = "tile_level"
+    )
+    val speaking = level > CallAudioLevels.SPEAKING_THRESHOLD
     Surface(
         modifier = modifier.clickable(onClick = onClick),
         shape = RoundedCornerShape(24.dp),
         color = Color.Black,
-        border = androidx.compose.foundation.BorderStroke(1.5.dp, if (connected && !muted) accent.copy(alpha = .85f) else Color.White.copy(alpha = .10f)),
+        border = androidx.compose.foundation.BorderStroke(if (speaking) 2.5.dp else 1.5.dp, if (speaking) accent.copy(alpha = .45f + .55f * level) else if (connected && !muted) accent.copy(alpha = .35f) else Color.White.copy(alpha = .10f)),
         tonalElevation = 4.dp
     ) {
         Box(Modifier.fillMaxSize()) {
@@ -812,9 +834,11 @@ private fun CallVideoTile(
                     verticalArrangement = Arrangement.Center
                 ) {
                     Box(contentAlignment = Alignment.Center) {
-                        if (connected && !muted) Box(
-                            Modifier.size(70.dp).graphicsLayer { scaleX = ring; scaleY = ring; alpha = 1.6f - ring }
-                                .border(2.dp, Color.White.copy(alpha = .55f), androidx.compose.foundation.shape.CircleShape)
+                        if (connected && !muted && level > 0.02f) Box(
+                            Modifier.size(70.dp).graphicsLayer {
+                                val sc = if (reduceMotion) 1.08f else 1f + .30f * level
+                                scaleX = sc; scaleY = sc; alpha = .25f + .75f * level
+                            }.border(2.dp, accent.copy(alpha = .8f), androidx.compose.foundation.shape.CircleShape)
                         )
                         Box(
                             modifier = Modifier.size(62.dp).clip(androidx.compose.foundation.shape.CircleShape).background(Color.White.copy(alpha = .18f)),
@@ -845,6 +869,14 @@ private fun CallVideoTile(
                     if (muted) {
                         Spacer(Modifier.width(5.dp))
                         Icon(Icons.Default.MicOff, "Muted", tint = Color(0xFFFF8A80), modifier = Modifier.size(14.dp))
+                    } else if (speaking) {
+                        // Tiny live level bars next to the name.
+                        Spacer(Modifier.width(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            listOf(.45f, 1f, .65f).forEach { f ->
+                                Box(Modifier.width(3.dp).height((4 + 9 * level * f).dp).clip(RoundedCornerShape(2.dp)).background(accent))
+                            }
+                        }
                     }
                 }
             }

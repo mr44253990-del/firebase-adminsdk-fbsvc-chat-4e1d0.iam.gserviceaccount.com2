@@ -61,12 +61,14 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         // If a user is currently authenticated, refresh the Firestore token used by the Worker.
         val currentUid = FirebaseAuth.getInstance().currentUser?.uid
         if (currentUid != null) {
+            val now = System.currentTimeMillis()
             FirebaseFirestore.getInstance().collection("fcm_tokens")
                 .document(currentUid)
-                .set(mapOf("token" to token, "updatedAt" to System.currentTimeMillis(), "platform" to "android"), com.google.firebase.firestore.SetOptions.merge())
+                .set(mapOf("token" to token, "updatedAt" to now, "platform" to "android"), com.google.firebase.firestore.SetOptions.merge())
+                .addOnFailureListener { e -> Log.e("FCM_SERVICE", "fcm_tokens refresh failed: ${e.message}") }
             FirebaseFirestore.getInstance().collection("users")
                 .document(currentUid)
-                .update(mapOf("fcmToken" to token, "fcmTokenUpdatedAt" to System.currentTimeMillis()))
+                .update(mapOf("fcmToken" to token, "fcmTokenUpdatedAt" to now))
                 .addOnSuccessListener {
                     Log.d("FCM_SERVICE", "Successfully updated profile FCM routing token.")
                 }
@@ -79,8 +81,22 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
         val notificationType = remoteMessage.data["notificationType"] ?: "message"
-        markDeviceReachableFromPush(notificationType, remoteMessage.data["probeId"])
         Log.d("FCM_SERVICE", "Message received from: ${remoteMessage.from}")
+        try {
+            handleMessage(remoteMessage, notificationType)
+        } finally {
+            // Presence lease + delivery acks run AFTER the notification is posted.
+            // Before v7.2 the presence write blocked onMessageReceived for up to 12 s
+            // (Tasks.await) before notify() was ever called, so on a slow network the
+            // notification arrived late — or not at all if Android/XOS froze or killed
+            // the background process during the wait. The user-visible alert is now
+            // posted first; bookkeeping uses whatever budget remains.
+            markDeviceReachableFromPush(notificationType, remoteMessage.data["probeId"])
+            runCatching { DeliveryAck.ackAllPending() }
+        }
+    }
+
+    private fun handleMessage(remoteMessage: RemoteMessage, notificationType: String) {
 
         // Extract title and body
         val rawTitle = remoteMessage.notification?.title ?: remoteMessage.data["title"] ?: "New Message"
@@ -90,11 +106,8 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         val hideContent = AppLockManager.isEnabled(this) || privacy.hideNotificationContent
         val title = if (hideContent) "Convo Chat" else plainNotificationText(rawTitle).ifBlank { "Convo Chat" }
         val senderId = remoteMessage.data["senderId"] ?: ""
-        // Presence probes are data-only and intentionally not user-visible. Both the
-        // RTDB reachability lease and the Firestore dashboard acknowledgement update.
-        // Any wake-up (probe or push) proves this device is reachable: acknowledge delivery of
-        // messages that arrived while it was offline so senders see ✓✓ without opening the chat.
-        runCatching { DeliveryAck.ackAllPending() }
+        // Presence probes are data-only and intentionally not user-visible; the
+        // reachability lease + delivery acks still run in onMessageReceived's finally.
         if (notificationType == "presence_probe") return
         // Multi-account phones: a push addressed to a different saved account becomes a
         // "Switch account" notification; pushes for accounts no longer on this phone are dropped.
@@ -183,7 +196,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
     /** Downloads a photo for a rich notification (bounded size/time) and exposes it via FileProvider. */
     private fun notificationImage(url: String): Pair<android.graphics.Bitmap, Uri>? = runCatching {
         val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
-            connectTimeout = 5_000; readTimeout = 7_000; instanceFollowRedirects = true
+            connectTimeout = 3_000; readTimeout = 4_000; instanceFollowRedirects = true
         }
         val bytes = conn.inputStream.use { input ->
             val out = java.io.ByteArrayOutputStream()
@@ -244,7 +257,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
 
         // onMessageReceived runs on a worker thread with a ~20 s budget. Wait briefly so the
         // writes actually leave the device before Android freezes the background process.
-        runCatching { com.google.android.gms.tasks.Tasks.await(com.google.android.gms.tasks.Tasks.whenAll(write, ack), 12, java.util.concurrent.TimeUnit.SECONDS) }
+        runCatching { com.google.android.gms.tasks.Tasks.await(com.google.android.gms.tasks.Tasks.whenAll(write, ack), 5, java.util.concurrent.TimeUnit.SECONDS) }
             .onFailure { Log.w("FCM_SERVICE", "Presence write not confirmed in time: ${it.message}") }
     }
 
@@ -524,7 +537,7 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         // channel, because Android channel sounds cannot be changed after creation.
         val customSound = notificationType == "message" && com.example.ui.AppSoundStore.activeFile(this, com.example.ui.AppSoundStore.NOTIFICATION) != null
         val (channelId, channelName, pattern, category) = when (notificationType) {
-            "message" -> if (customSound) NotificationStyle("convo_messages_custom_v1", "Messages (custom sound)", longArrayOf(0, 120, 70, 150), NotificationCompat.CATEGORY_MESSAGE)
+            "message", "group_message" -> if (customSound && notificationType == "message") NotificationStyle("convo_messages_custom_v1", "Messages (custom sound)", longArrayOf(0, 120, 70, 150), NotificationCompat.CATEGORY_MESSAGE)
                 else NotificationStyle("convo_messages_v1", "Messages", longArrayOf(0, 120, 70, 150), NotificationCompat.CATEGORY_MESSAGE)
             "friend_request", "friend_accepted", "message_request", "message_accepted" ->
                 NotificationStyle("convo_requests_v1", "Requests", longArrayOf(0, 220, 100, 220), NotificationCompat.CATEGORY_SOCIAL)
@@ -539,7 +552,9 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
         // One notification per conversation; new messages are appended to it.
         val notificationId = if (isMessage) ("chat_" + senderId).hashCode() else System.currentTimeMillis().toInt()
         val messageSound = Uri.parse("android.resource://$packageName/${R.raw.mixkit_confirmation_tone_2867}")
-        val avatar = if (senderId.isNotBlank() || senderProfileUrl.startsWith("http")) NotificationAvatarCache.load(this, senderId, senderProfileUrl) else null
+        // Cached avatar only: downloading here used to delay the notification itself
+        // by seconds on slow networks. The cache is warmed in the background below.
+        val avatar = if (senderId.isNotBlank() || senderProfileUrl.startsWith("http")) NotificationAvatarCache.loadCachedOnly(this, senderId, senderProfileUrl) else null
         val accent = if (isMessage) ConvoNotificationArt.accentFor(senderId) else 0xFF7C5CFC.toInt()
         val avatarBitmap = avatar?.let { circleBitmap(it) } ?: if (isMessage) ConvoNotificationArt.initialsAvatar(senderName.ifBlank { title }, senderId) else null
 
@@ -681,6 +696,12 @@ class MyFirebaseMessagingService : FirebaseMessagingService() {
             MessageReminder.schedule(this, senderId, senderName.ifBlank { title }, messageBody, sentAt)
         }
         if (customSound) com.example.ui.AppSoundStore.playCustom(this, com.example.ui.AppSoundStore.NOTIFICATION)
+        // Warm the avatar cache for the next push from this sender (best effort).
+        if (avatar == null && senderId.isNotBlank()) {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { NotificationAvatarCache.load(applicationContext, senderId, senderProfileUrl) }
+            }
+        }
     }
 
     private fun circleBitmap(source: android.graphics.Bitmap): android.graphics.Bitmap {

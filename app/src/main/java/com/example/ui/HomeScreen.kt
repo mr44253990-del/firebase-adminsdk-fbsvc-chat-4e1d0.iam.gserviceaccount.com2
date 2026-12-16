@@ -99,6 +99,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.R
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.geometry.Offset
 import com.example.data.ActivityNotification
 import com.example.ui.SmartMutedChatMenu
 import com.example.ui.AccountSwitchBanner
@@ -110,6 +112,7 @@ import com.example.data.MessageRequest
 import com.example.data.Post
 import com.example.data.OfflineReels
 import com.example.data.ReelSeenStore
+import com.example.data.ReelSignalStore
 import com.example.data.ReelLinks
 import com.example.data.ReelsConfig
 import com.example.data.embedPlaybackUrl
@@ -562,7 +565,9 @@ fun HomeScreen(
             }
         },
         bottomBar = {
-            if (currentTab != 6) {
+            // v7.2: the same floating glass capsule stays visible on Reels
+            // (tab 6) with Reels as the active slot; video runs behind it.
+            run {
                 // v6.4 smart capsule: dynamic liquid-glass pill, a spring sliding
                 // selected indicator, unread badge on Chats, haptic on switch and
                 // press-scale micro-interaction. Same five slots and tab indices
@@ -574,6 +579,7 @@ fun HomeScreen(
                     1 -> 1
                     2 -> 3
                     5 -> 4
+                    6 -> if (flagshipConfig.reelsEnabled) 3 else -1
                     else -> -1
                 }
                 Box(
@@ -587,6 +593,10 @@ fun HomeScreen(
                             .fillMaxWidth()
                             .height(68.dp)
                             .shadow(16.dp, RoundedCornerShape(34.dp), ambientColor = MaterialTheme.colorScheme.primary.copy(alpha = .30f), spotColor = MaterialTheme.colorScheme.primary.copy(alpha = .30f))
+                            .then(
+                                if (currentTab == 6) Modifier.background(Color.Black.copy(alpha = .55f), RoundedCornerShape(34.dp))
+                                else Modifier
+                            )
                             .dynamicLiquidGlass(RoundedCornerShape(34.dp))
                     ) {
                         val slotWidth = maxWidth / 5
@@ -673,7 +683,12 @@ fun HomeScreen(
                                         label,
                                         fontSize = 11.sp,
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = when {
+                                            currentTab == 6 && isSelected -> Color.White
+                                            currentTab == 6 -> Color.White.copy(alpha = .78f)
+                                            isSelected -> MaterialTheme.colorScheme.onPrimaryContainer
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
                                         maxLines = 1
                                     )
                                 }
@@ -699,8 +714,8 @@ fun HomeScreen(
                             ) { NovaCreateButton() }
                             // Always five slots so create stays centred. Reels off -> Groups.
                             if (flagshipConfig.reelsEnabled) {
-                                NavSlot(3, tr("Reels"), "nav_slot4", onClick = { viewModel.openReel() }) {
-                                    NovaNavIcon(Icons.Default.SmartDisplay, tr("Reels"), selected = false)
+                                NavSlot(3, tr("Reels"), "nav_slot4", onClick = { if (currentTab != 6) viewModel.openReel() }) {
+                                    NovaNavIcon(Icons.Default.SmartDisplay, tr("Reels"), selected = currentTab == 6)
                                 }
                             } else {
                                 NavSlot(3, tr("Groups"), "nav_slot4", onClick = { viewModel.setCurrentTab(2) }) {
@@ -752,7 +767,13 @@ fun HomeScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(scaffoldBgColor)
-                .padding(innerPadding)
+                .padding(
+                    // Reels: ignore the bottom-bar inset so the video fills
+                    // the screen behind the floating capsule (creator info
+                    // inside the feed pads itself above the capsule).
+                    if (currentTab == 6) PaddingValues(top = innerPadding.calculateTopPadding())
+                    else innerPadding
+                )
                 .novaTabEntrance(currentTab)
         ) {
             // Occasional, non-blocking Premium reminder (max once every three days, never for members).
@@ -2919,7 +2940,26 @@ fun HomeScreen(
                             initialPostId = selectedReelPostId,
                             onProfileSelected = onProfileSelected,
                             onCreateReel = { viewModel.prepareComposer("reel"); onCreatePost() },
-                            onClose = { viewModel.setCurrentTab(0) }
+                            onClose = { viewModel.setCurrentTab(0) },
+                            lockEnabled = lockEnabled,
+                            onToggleLock = { if (lockEnabled) showLockDisableConfirm = true else showLockSetup = true },
+                            isAdminOrStaff = isAdmin || isStaff,
+                            onOpenShield = {
+                                if (isAdmin || isStaff) viewModel.setCurrentTab(3)
+                                else {
+                                    viewModel.requestSettingsPage("privacy")
+                                    viewModel.setCurrentTab(4)
+                                }
+                            },
+                            unreadNotifications = activityNotifications.count { !it.isRead } + friendRequests.size + messageRequests.size,
+                            onOpenNotifications = {
+                                showActivityCenter = true
+                                viewModel.dismissInAppNotification()
+                                viewModel.markAllActivityRead()
+                            },
+                            currentUserAvatarUrl = currentUser?.profileImageUrl.orEmpty(),
+                            onOpenAccount = { showAccountMenu = true },
+                            onOpenFriends = { viewModel.setCurrentTab(5) }
                         )
                     }
                 }
@@ -3960,6 +4000,7 @@ fun FullScreenStoryViewer(
 }
 
 @OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ReelsFeedScreen(
     posts: List<Post>,
@@ -3968,37 +4009,60 @@ fun ReelsFeedScreen(
     initialPostId: String? = null,
     onProfileSelected: (User) -> Unit,
     onCreateReel: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    lockEnabled: Boolean = false,
+    onToggleLock: () -> Unit = {},
+    isAdminOrStaff: Boolean = false,
+    onOpenShield: () -> Unit = {},
+    unreadNotifications: Int = 0,
+    onOpenNotifications: () -> Unit = {},
+    currentUserAvatarUrl: String = "",
+    onOpenAccount: () -> Unit = {},
+    onOpenFriends: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var hiddenReelIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showSubmitLink by remember { mutableStateOf(false) }
     var showOffline by remember { mutableStateOf(false) }
     var showSearch by remember { mutableStateOf(false) }
+    var showReelSettings by remember { mutableStateOf(false) }
     var offlineStartId by remember { mutableStateOf<String?>(null) }
     var searchAnchorId by remember { mutableStateOf<String?>(null) }
+    // v7.2: For You / Following segmented feed (reference design).
+    var feedMode by rememberSaveable { mutableStateOf("foryou") }
+    val currentUser by viewModel.currentUserState.collectAsState()
+    val followingIds = currentUser?.following.orEmpty().toSet()
     val online = remember(posts) { OfflineReels.isOnline(context) }
     val offlineItems by OfflineReels.items.collectAsState()
     LaunchedEffect(Unit) { OfflineReels.load(context); ReelsConfig.start() }
-    // Auto-scroll (v6.9): when on, a finished reel advances to the next one
-    // instead of looping. Persisted per device.
     val reelsPrefs = remember(context) {
         context.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
     }
     var autoScroll by remember { mutableStateOf(reelsPrefs.getBoolean("auto_scroll", false)) }
+    // Sound / loudness / preload live here so the header settings sheet, the
+    // per-reel ⋮ menu and the players all share one state (v7.2).
+    var soundOn by remember { mutableStateOf(reelsPrefs.getBoolean("reel_sound_on", true)) }
+    var loudnessBoost by remember { mutableStateOf(reelsPrefs.getBoolean("loudness_boost", false)) }
+    var preloadNext by remember { mutableStateOf(reelsPrefs.getBoolean("preload_next", true)) }
+    fun setSoundOn(on: Boolean) {
+        soundOn = on
+        reelsPrefs.edit().putBoolean("reel_sound_on", on).apply()
+    }
+    fun setLoudnessBoost(on: Boolean) {
+        loudnessBoost = on
+        reelsPrefs.edit().putBoolean("loudness_boost", on).apply()
+    }
     val feedScope = rememberCoroutineScope()
 
-    // v6.6: random order, no repeats. Seen ids live on the phone; when every
-    // reel has been seen the pool reshuffles. Expired reels never show.
-    // Offline (or no online reels): the downloaded native pack plays instead.
-    // STABLE ORDER (v6.8): the feed order is frozen for the session. Before,
-    // every posts update (like/comment/view) recomputed the shuffle and the
-    // seen-filter dropped the current reel, so tapping Like visibly jumped
-    // to a different video. Now existing order never changes; new reels are
-    // appended at the end, hidden/expired ones removed in place.
+    // STABLE ORDER (v6.8, kept): each feed's order is frozen for the session.
+    // v7.2: the initial For You order comes from ReelSignalStore ranking
+    // (affinity/freshness/diversity, unseen first = no-repeat); Following is
+    // newest-first from followed creators. New reels append at the end,
+    // hidden/expired ones are removed in place — the feed never jumps.
     val sessionSeed = remember { System.currentTimeMillis() }
-    var stableReelIds by remember { mutableStateOf<List<String>>(emptyList()) }
-    var stableOffline by remember { mutableStateOf<Boolean?>(null) }
+    var stableByMode by remember {
+        mutableStateOf<Map<String, Pair<Boolean, List<String>>>>(emptyMap())
+    }
     val nowMs = System.currentTimeMillis()
     val onlineReels = posts.filter {
         (it.videoUrl.isNotBlank() || it.isEmbedReel || it.thumbnailUrl.isNotBlank()) &&
@@ -4006,194 +4070,441 @@ fun ReelsFeedScreen(
             (it.expiresAt <= 0L || it.expiresAt > nowMs)
     }
     val useOffline = (!online || onlineReels.isEmpty() || offlineStartId != null) && offlineItems.isNotEmpty()
-    val poolPosts = if (useOffline) offlineItems.map { it.toPost() }.filter { it.id !in hiddenReelIds } else onlineReels
-    LaunchedEffect(useOffline, poolPosts.map { it.id }, hiddenReelIds, searchAnchorId, offlineStartId) {
-        val poolIds = poolPosts.map { it.id }
-        if (stableOffline != useOffline || stableReelIds.isEmpty()) {
+    val basePool = if (useOffline) offlineItems.map { it.toPost() }.filter { it.id !in hiddenReelIds } else onlineReels
+    val poolPosts = if (feedMode == "following") {
+        basePool.filter { it.senderId.isNotBlank() && it.senderId in followingIds }
+    } else basePool
+    val poolIds = poolPosts.map { it.id }
+    LaunchedEffect(feedMode, useOffline, poolIds, hiddenReelIds, searchAnchorId, offlineStartId) {
+        val existing = stableByMode[feedMode]
+        val anchor = searchAnchorId ?: offlineStartId ?: initialPostId
+        fun rankedOrder(pool: List<Post>): List<String> {
             val seen = ReelSeenStore.seenIds(context)
-            val unseen = poolPosts.filter { it.id !in seen }
-            val base = (if (unseen.isEmpty()) poolPosts else unseen)
-                .shuffled(kotlin.random.Random(sessionSeed)).map { it.id }
-            val anchor = searchAnchorId ?: offlineStartId ?: initialPostId
-            stableReelIds = if (anchor != null && anchor in poolIds)
-                listOf(anchor) + base.filter { it != anchor } else base
-            stableOffline = useOffline
+            return if (feedMode == "following") {
+                (pool.filter { it.id !in seen }.sortedByDescending { it.timestamp } +
+                    pool.filter { it.id in seen }.sortedByDescending { it.timestamp })
+                    .map { it.id }
+            } else {
+                // No-repeat first (unseen pool), smart ranking inside each pool.
+                (ReelSignalStore.rank(context, pool.filter { it.id !in seen }, sessionSeed, seen) +
+                    ReelSignalStore.rank(context, pool.filter { it.id in seen }, sessionSeed, seen))
+                    .map { it.id }
+            }
+        }
+        val nextIds = if (existing == null || existing.first != useOffline || existing.second.isEmpty()) {
+            val base = rankedOrder(poolPosts)
+            if (anchor != null && anchor in poolIds) listOf(anchor) + base.filter { it != anchor } else base
         } else {
-            val kept = stableReelIds.filter { it in poolIds }
-            val fresh = poolIds.filter { it !in kept }
-                .shuffled(kotlin.random.Random(sessionSeed + kept.size))
-            val anchor = searchAnchorId ?: offlineStartId
-            stableReelIds = if (anchor != null && anchor in poolIds && kept.firstOrNull() != anchor)
-                listOf(anchor) + (kept + fresh).filter { it != anchor }
-            else kept + fresh
+            val kept = existing.second.filter { it in poolIds }
+            val freshPosts = poolPosts.filter { it.id !in kept }
+            val fresh = if (feedMode == "following") {
+                freshPosts.sortedByDescending { it.timestamp }.map { it.id }
+            } else {
+                ReelSignalStore.rank(context, freshPosts, sessionSeed + kept.size, ReelSeenStore.seenIds(context)).map { it.id }
+            }
+            val merged = kept + fresh
+            if (anchor != null && anchor in poolIds && merged.firstOrNull() != anchor)
+                listOf(anchor) + merged.filter { it != anchor }
+            else merged
+        }
+        if (existing == null || existing.second != nextIds || existing.first != useOffline) {
+            stableByMode = stableByMode + (feedMode to (useOffline to nextIds))
         }
     }
+    val stableReelIds = stableByMode[feedMode]?.second.orEmpty()
     val reels = remember(stableReelIds, poolPosts) {
         val byId = poolPosts.associateBy { it.id }
         stableReelIds.mapNotNull { byId[it] }.ifEmpty { poolPosts }
     }
     if (showOffline) {
-        OfflineVideosScreen(
-            posts = posts,
-            onClose = { showOffline = false },
-            onPlayOffline = { post -> offlineStartId = post.id; showOffline = false }
-        )
+        Box(Modifier.fillMaxSize().background(Color.Black).padding(bottom = 96.dp)) {
+            OfflineVideosScreen(
+                posts = posts,
+                onClose = { showOffline = false },
+                onPlayOffline = { post -> offlineStartId = post.id; showOffline = false }
+            )
+        }
         return
     }
     if (showSearch) {
-        ReelsSearchScreen(
-            posts = posts,
-            onClose = { showSearch = false },
-            onOpenReel = { post ->
-                showSearch = false
-                offlineStartId = null
-                // Reopen the feed anchored on the chosen reel via hidden-set reset:
-                // simplest reliable path is the shared video dialog ordering below.
-                hiddenReelIds = hiddenReelIds
-                searchAnchorId = post.id
-            }
-        )
+        Box(Modifier.fillMaxSize().background(Color.Black).padding(bottom = 96.dp)) {
+            ReelsSearchScreen(
+                posts = posts,
+                onClose = { showSearch = false },
+                onOpenReel = { post ->
+                    showSearch = false
+                    offlineStartId = null
+                    feedMode = "foryou"
+                    searchAnchorId = post.id
+                }
+            )
+        }
         return
     }
     if (showSubmitLink) {
         SubmitReelLinkDialog(viewModel = viewModel, onDismiss = { showSubmitLink = false })
     }
-    if (reels.isEmpty()) {
-        Column(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.statusBars).padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onClose) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White) }
-                Text(tr("Reels"), color = Color.White, fontWeight = FontWeight.Black, fontSize = 27.sp, modifier = Modifier.weight(1f))
-                IconButton(onClick = { showSearch = true }) { Icon(Icons.Default.Search, "Search reels", tint = Color.White) }
-                IconButton(onClick = { showOffline = true }) { Icon(Icons.Default.Download, "Offline videos", tint = Color.White) }
-                IconButton(onClick = { showSubmitLink = true }) { Icon(Icons.Outlined.Link, "Submit a YouTube/TikTok link", tint = Color.White) }
-                IconButton(onClick = onCreateReel) { Icon(Icons.Default.Add, "Create reel", tint = Color.White) }
-            }
-            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-                Icon(Icons.Outlined.VideoLibrary, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
-                Spacer(Modifier.height(12.dp)); Text(tr("No reels yet"), color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+    if (showReelSettings) {
+        ModalBottomSheet(
+            onDismissRequest = { showReelSettings = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text("Reels settings • রিলস সেটিংস", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.ExtraBold)
                 Text(
-                    if (!online) "Internet নেই — offline ভিডিও download করা থাকলে এখানে চলত।"
-                    else "Create a reel, or submit a YouTube/TikTok link — it publishes directly to Reels.",
-                    color = Color.White.copy(.65f), textAlign = TextAlign.Center
+                    "Quality: embed ভিডিও provider নিজে auto বেছে নেয়, Convo reel original file-এ চলে।",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp
                 )
-                Spacer(Modifier.height(12.dp)); Button(onClick = onCreateReel) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text(tr("Create Reel")) }
-                Spacer(Modifier.height(8.dp)); OutlinedButton(onClick = { showSubmitLink = true }) { Icon(Icons.Outlined.Link, null); Spacer(Modifier.width(6.dp)); Text("Submit link • লিংক পাঠান") }
-                Spacer(Modifier.height(8.dp)); OutlinedButton(onClick = { showOffline = true }) { Icon(Icons.Default.Download, null); Spacer(Modifier.width(6.dp)); Text("Offline videos • অফলাইন") }
+                Spacer(Modifier.height(8.dp))
+                ReelSettingSwitch("Auto-scroll • শেষ হলে পরের ভিডিও", autoScroll) {
+                    autoScroll = it
+                    reelsPrefs.edit().putBoolean("auto_scroll", it).apply()
+                }
+                ReelSettingSwitch("Sound • শব্দ চালু", soundOn) { setSoundOn(it) }
+                ReelSettingSwitch("Loudness boost • শব্দ জোরে (সীমিত, বিকৃতি ছাড়া)", loudnessBoost) { setLoudnessBoost(it) }
+                ReelSettingSwitch("Preload next reel • পরের ভিডিও আগে লোড (data বেশি লাগে)", preloadNext) {
+                    preloadNext = it
+                    reelsPrefs.edit().putBoolean("preload_next", it).apply()
+                }
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                ReelSettingRow(Icons.Default.Download, "Offline videos • অফলাইন ভিডিও") {
+                    showReelSettings = false; showOffline = true
+                }
+                ReelSettingRow(Icons.Outlined.Link, "Submit link • YouTube/TikTok লিংক পাঠান") {
+                    showReelSettings = false; showSubmitLink = true
+                }
+                ReelSettingRow(Icons.Default.Add, "Create reel • রিল বানান") {
+                    showReelSettings = false; onCreateReel()
+                }
+                ReelSettingRow(Icons.Default.RestartAlt, "Reset watch history • দেখার ইতিহাস মুছুন") {
+                    ReelSeenStore.clear(context)
+                    ReelSignalStore.reset(context)
+                    showReelSettings = false
+                    Toast.makeText(context, "History reset • পরের বার নতুন করে সাজবে", Toast.LENGTH_SHORT).show()
+                }
             }
-        }
-        return
-    }
-    val anchorId = searchAnchorId ?: offlineStartId ?: initialPostId
-    val startPage = remember(reels.map { it.id }, anchorId) {
-        val base = (Int.MAX_VALUE / 2).let { it - (it % reels.size) }
-        base + reels.indexOfFirst { it.id == anchorId }.coerceAtLeast(0)
-    }
-    val pager = rememberPagerState(initialPage = startPage, pageCount = { Int.MAX_VALUE })
-    // Anchor fix (v6.9): wait until the stable order actually contains the
-    // anchor (search pick / deep link), then compute its page from the
-    // reels list at that moment. The old effect fired before the stable
-    // order updated and scrolled to a stale page. Handled once per anchor
-    // so later appends never yank the user back.
-    var handledAnchorId by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(anchorId, stableReelIds) {
-        if (anchorId == null || handledAnchorId == anchorId) return@LaunchedEffect
-        if (stableReelIds.firstOrNull() == anchorId || reels.any { it.id == anchorId }) {
-            val index = reels.indexOfFirst { it.id == anchorId }
-            if (index >= 0) {
-                val base = (Int.MAX_VALUE / 2).let { it - (it % reels.size) }
-                runCatching { pager.scrollToPage(base + index) }
-                handledAnchorId = anchorId
-            }
-        }
-    }
-    LaunchedEffect(reels, pager) {
-        snapshotFlow { pager.currentPage }.collect { page ->
-            val current = reels[page % reels.size]
-            ReelSeenStore.markSeen(context, current.id)
-            if (current.videoUrl.startsWith("/")) OfflineReels.markSeenOffline(context, current.id)
-            // Preload the next reels (native cache; embeds pre-warm next page).
-            VideoPlayerManager.preload(context, (1..3).map { offset -> reels[(page + offset) % reels.size].videoUrl }.filter { it.isNotBlank() })
         }
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        VerticalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
-            val source = reels[page % reels.size]
-            ImmersiveVideoPage(
-                post = source, owner = users.find { it.uid == source.senderId },
-                isActive = pager.currentPage == page, isNext = page == pager.currentPage + 1,
-                viewModel = viewModel, pageKey = page,
-                autoScroll = autoScroll,
-                onEnded = {
-                    if (autoScroll && pager.currentPage == page) {
-                        feedScope.launch {
-                            runCatching { pager.animateScrollToPage(page + 1) }
+        if (reels.isEmpty()) {
+            Column(
+                Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars)
+                    .padding(top = 118.dp, start = 24.dp, end = 24.dp, bottom = 110.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                if (feedMode == "following") {
+                    Icon(Icons.Default.PeopleAlt, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.height(12.dp))
+                    Text("Following-এ এখনো reel নেই", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                    Text(
+                        if (followingIds.isEmpty())
+                            "আপনি এখনো কাউকে follow করেননি। For You-তে creator-এর Follow বাটন চাপলে তার reel এখানে আসবে।"
+                        else
+                            "Follow করা creator-রা এখনো reel দেননি, অথবা তাদের reel-এর মেয়াদ শেষ।",
+                        color = Color.White.copy(.65f), textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    Button(onClick = { feedMode = "foryou" }) { Text("For You দেখুন") }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onOpenFriends) {
+                        Icon(Icons.Default.PersonAdd, null); Spacer(Modifier.width(6.dp)); Text("মানুষ খুঁজে follow করুন")
+                    }
+                } else {
+                    Icon(Icons.Outlined.VideoLibrary, null, Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.height(12.dp))
+                    Text(tr("No reels yet"), color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (!online) "Internet নেই — offline ভিডিও download করা থাকলে এখানে চলত।"
+                        else "Create a reel, or submit a YouTube/TikTok link — it publishes directly to Reels.",
+                        color = Color.White.copy(.65f), textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = onCreateReel) { Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text(tr("Create Reel")) }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { showSubmitLink = true }) { Icon(Icons.Outlined.Link, null); Spacer(Modifier.width(6.dp)); Text("Submit link • লিংক পাঠান") }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { showOffline = true }) { Icon(Icons.Default.Download, null); Spacer(Modifier.width(6.dp)); Text("Offline videos • অফলাইন") }
+                }
+            }
+        } else {
+            // One pager per feed mode: switching For You/Following starts that
+            // feed at its own top and never disturbs the other's frozen order.
+            key(feedMode) {
+                val anchorId = if (feedMode == "foryou") (searchAnchorId ?: offlineStartId ?: initialPostId) else null
+                val startPage = remember(reels.map { it.id }, anchorId) {
+                    val base = (Int.MAX_VALUE / 2).let { it - (it % reels.size) }
+                    base + reels.indexOfFirst { it.id == anchorId }.coerceAtLeast(0)
+                }
+                val pager = rememberPagerState(initialPage = startPage, pageCount = { Int.MAX_VALUE })
+                var handledAnchorId by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(anchorId, stableReelIds) {
+                    if (anchorId == null || handledAnchorId == anchorId) return@LaunchedEffect
+                    if (stableReelIds.firstOrNull() == anchorId || reels.any { it.id == anchorId }) {
+                        val index = reels.indexOfFirst { it.id == anchorId }
+                        if (index >= 0) {
+                            val base = (Int.MAX_VALUE / 2).let { it - (it % reels.size) }
+                            runCatching { pager.scrollToPage(base + index) }
+                            handledAnchorId = anchorId
                         }
                     }
-                },
-                onProfileSelected = { user -> VideoPlayerManager.pause(); onProfileSelected(user) },
-                onNotInterested = { hiddenReelIds = hiddenReelIds + source.id },
-                onOpenOffline = { showOffline = true },
-                onOpenSearch = { showSearch = true }
-            )
-        }
-        // Clean top: small back button + one glass capsule (search/offline/link/add).
-        Box(
-            Modifier.fillMaxWidth().height(96.dp).align(Alignment.TopCenter)
-                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .35f), Color.Transparent)))
-        )
-        IconButton(
-            onClick = onClose,
-            modifier = Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.statusBars)
-                .padding(10.dp).size(44.dp).background(Color.Black.copy(.28f), CircleShape)
-                .border(1.dp, Color.White.copy(alpha = .18f), CircleShape)
-        ) { Icon(Icons.Default.ArrowBack, "Back", tint = Color.White, modifier = Modifier.size(20.dp)) }
-        Row(
-            Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars).padding(10.dp)
-                .background(Color.Black.copy(.28f), CircleShape)
-                .border(1.dp, Color.White.copy(alpha = .18f), CircleShape),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = {
-                    autoScroll = !autoScroll
-                    reelsPrefs.edit().putBoolean("auto_scroll", autoScroll).apply()
-                    Toast.makeText(
-                        context,
-                        if (autoScroll) "Auto-scroll ON • শেষ হলে পরের ভিডিও" else "Auto-scroll OFF • একই ভিডিও loop হবে",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                },
-                modifier = Modifier.size(44.dp)
-                    .then(
-                        if (autoScroll) Modifier.background(
-                            MaterialTheme.colorScheme.primary.copy(alpha = .85f), CircleShape
-                        ) else Modifier
+                }
+                // Watch-signal collection (v7.2): how long each reel stayed on
+                // screen, whether it finished / looped, and quick skips feed
+                // the For You ranking. Recorded on swipe-away and on leaving.
+                val watchPostRef = remember { mutableStateOf<Post?>(null) }
+                val watchStartRef = remember { mutableLongStateOf(0L) }
+                val endedCounts = remember { mutableMapOf<String, Int>() }
+                val visitCounts = remember { mutableMapOf<String, Int>() }
+                fun flushWatchSignal() {
+                    val watched = watchPostRef.value ?: return
+                    val startedAt = watchStartRef.longValue
+                    if (startedAt <= 0L) return
+                    ReelSignalStore.recordWatch(
+                        context, watched,
+                        watchMs = System.currentTimeMillis() - startedAt,
+                        completed = (endedCounts[watched.id] ?: 0) > 0,
+                        rewatch = (visitCounts[watched.id] ?: 0) > 1 ||
+                            (endedCounts[watched.id] ?: 0) > 1
                     )
-            ) {
-                Icon(Icons.Default.Repeat, "Auto-scroll • অটো পরের ভিডিও", tint = Color.White, modifier = Modifier.size(20.dp))
-            }
-            IconButton(onClick = { showSearch = true }, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Default.Search, "Search reels • রিলস খুঁজুন", tint = Color.White, modifier = Modifier.size(20.dp))
-            }
-            IconButton(onClick = { showOffline = true }, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Default.Download, "Offline videos • অফলাইন ভিডিও", tint = Color.White, modifier = Modifier.size(20.dp))
-            }
-            IconButton(onClick = { showSubmitLink = true }, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Outlined.Link, "Submit a YouTube/TikTok link", tint = Color.White, modifier = Modifier.size(20.dp))
-            }
-            IconButton(onClick = onCreateReel, modifier = Modifier.size(44.dp)) {
-                Icon(Icons.Default.Add, "Create reel", tint = Color.White, modifier = Modifier.size(20.dp))
+                    watchStartRef.longValue = 0L
+                }
+                DisposableEffect(feedMode) {
+                    onDispose { flushWatchSignal() }
+                }
+                LaunchedEffect(reels, pager, preloadNext) {
+                    snapshotFlow { pager.currentPage }.collect { page ->
+                        val current = reels[page % reels.size]
+                        if (watchPostRef.value?.id != current.id) {
+                            flushWatchSignal()
+                            watchPostRef.value = current
+                            watchStartRef.longValue = System.currentTimeMillis()
+                            visitCounts[current.id] = (visitCounts[current.id] ?: 0) + 1
+                        }
+                        ReelSeenStore.markSeen(context, current.id)
+                        if (current.videoUrl.startsWith("/")) OfflineReels.markSeenOffline(context, current.id)
+                        if (preloadNext) {
+                            VideoPlayerManager.preload(context, (1..3).map { offset -> reels[(page + offset) % reels.size].videoUrl }.filter { it.isNotBlank() })
+                        }
+                    }
+                }
+                VerticalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
+                    val source = reels[page % reels.size]
+                    ImmersiveVideoPage(
+                        post = source, owner = users.find { it.uid == source.senderId },
+                        isActive = pager.currentPage == page,
+                        isNext = preloadNext && page == pager.currentPage + 1,
+                        viewModel = viewModel, pageKey = page,
+                        autoScroll = autoScroll,
+                        soundOn = soundOn, onSoundChange = { setSoundOn(it) },
+                        loudnessBoost = loudnessBoost,
+                        onToggleLoudnessBoost = { setLoudnessBoost(!loudnessBoost) },
+                        bottomContentPaddingDp = 104,
+                        topChromePaddingDp = 112,
+                        onEnded = {
+                            endedCounts[source.id] = (endedCounts[source.id] ?: 0) + 1
+                            if (autoScroll && pager.currentPage == page) {
+                                feedScope.launch {
+                                    runCatching { pager.animateScrollToPage(page + 1) }
+                                }
+                            }
+                        },
+                        onProfileSelected = { user -> VideoPlayerManager.pause(); onProfileSelected(user) },
+                        onNotInterested = {
+                            ReelSignalStore.recordInteraction(context, source, -2.0)
+                            hiddenReelIds = hiddenReelIds + source.id
+                        },
+                        onOpenOffline = { showOffline = true },
+                        onOpenSearch = { showSearch = true }
+                    )
+                }
             }
         }
+        // Reference top chrome: search pill + filter/lock/shield/bell/avatar,
+        // then the For You/Following segmented control (⋮ is per-reel, right).
+        Box(
+            Modifier.fillMaxWidth().height(168.dp).align(Alignment.TopCenter)
+                .background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .42f), Color.Transparent)))
+        )
+        ReelsTopChrome(
+            feedMode = feedMode,
+            onFeedMode = { feedMode = it },
+            lockEnabled = lockEnabled,
+            isAdminOrStaff = isAdminOrStaff,
+            unreadNotifications = unreadNotifications,
+            currentUserAvatarUrl = currentUserAvatarUrl,
+            onSearch = { showSearch = true },
+            onFilter = { showReelSettings = true },
+            onToggleLock = onToggleLock,
+            onOpenShield = onOpenShield,
+            onOpenNotifications = onOpenNotifications,
+            onOpenAccount = onOpenAccount,
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
         if (!online) {
             Surface(
                 shape = CircleShape, color = Color.Black.copy(alpha = .5f),
-                modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 12.dp)
+                modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 112.dp)
             ) {
                 Text("Offline • অফলাইন ভিডিও", color = Color.White, fontSize = 12.sp,
                     fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
             }
         }
+    }
+}
+
+/** Reference-style reels header: glass search pill, icon row, segmented feed switch. */
+@Composable
+private fun ReelsTopChrome(
+    feedMode: String,
+    onFeedMode: (String) -> Unit,
+    lockEnabled: Boolean,
+    isAdminOrStaff: Boolean,
+    unreadNotifications: Int,
+    currentUserAvatarUrl: String,
+    onSearch: () -> Unit,
+    onFilter: () -> Unit,
+    onToggleLock: () -> Unit,
+    onOpenShield: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    onOpenAccount: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val accent = Color(0xFFC4A8FF)
+    Column(
+        modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f).height(46.dp)
+                    .background(Color.Black.copy(alpha = .38f), CircleShape)
+                    .border(1.dp, Color.White.copy(alpha = .20f), CircleShape)
+                    .clickable(onClickLabel = "Search reels • রিলস খুঁজুন") { onSearch() }
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Search, null, tint = accent, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Search", color = Color.White.copy(alpha = .88f), fontSize = 15.sp, maxLines = 1)
+            }
+            Spacer(Modifier.width(2.dp))
+            IconButton(onClick = onFilter, modifier = Modifier.size(42.dp)) {
+                Icon(Icons.Default.Tune, "Reels settings • রিলস সেটিংস", tint = Color.White, modifier = Modifier.size(23.dp))
+            }
+            IconButton(onClick = onToggleLock, modifier = Modifier.size(42.dp)) {
+                Icon(
+                    if (lockEnabled) Icons.Default.Lock else Icons.Default.LockOpen,
+                    if (lockEnabled) "App lock on • লক চালু" else "Set app lock • অ্যাপ লক দিন",
+                    tint = accent, modifier = Modifier.size(23.dp)
+                )
+            }
+            IconButton(onClick = onOpenShield, modifier = Modifier.size(42.dp)) {
+                Icon(
+                    if (isAdminOrStaff) Icons.Outlined.AdminPanelSettings else Icons.Outlined.Shield,
+                    if (isAdminOrStaff) "Admin / staff panel" else "Privacy & security • গোপনীয়তা ও নিরাপত্তা",
+                    tint = accent, modifier = Modifier.size(23.dp)
+                )
+            }
+            BadgedBox(
+                badge = {
+                    if (unreadNotifications > 0) Badge { Text(unreadNotifications.coerceAtMost(99).toString()) }
+                }
+            ) {
+                IconButton(onClick = onOpenNotifications, modifier = Modifier.size(42.dp)) {
+                    Icon(Icons.Outlined.Notifications, "Notifications • নোটিফিকেশন", tint = Color.White, modifier = Modifier.size(23.dp))
+                }
+            }
+            IconButton(onClick = onOpenAccount, modifier = Modifier.size(44.dp)) {
+                AsyncImage(
+                    model = currentUserAvatarUrl.ifBlank { null },
+                    contentDescription = "Account • আমার অ্যাকাউন্ট",
+                    error = painterResource(R.drawable.img_app_logo),
+                    modifier = Modifier.size(38.dp).clip(CircleShape)
+                        .border(
+                            2.dp,
+                            Brush.linearGradient(listOf(Color(0xFFB388FF), Color(0xFFFF5FA2), Color(0xFF4FC3F7))),
+                            CircleShape
+                        )
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        // Segmented For You / Following with a sliding purple indicator.
+        BoxWithConstraints(
+            Modifier.width(236.dp).height(42.dp)
+                .background(Color.Black.copy(alpha = .38f), CircleShape)
+                .border(1.dp, Color.White.copy(alpha = .18f), CircleShape)
+        ) {
+            val segmentWidth = maxWidth / 2
+            val indicatorX by animateDpAsState(
+                targetValue = if (feedMode == "following") segmentWidth else 0.dp,
+                animationSpec = spring(dampingRatio = .8f, stiffness = Spring.StiffnessMediumLow),
+                label = "reels_segment_x"
+            )
+            Box(
+                Modifier.align(Alignment.CenterStart).offset(x = indicatorX)
+                    .width(segmentWidth).fillMaxHeight().padding(3.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color(0xFFB388FF), MaterialTheme.colorScheme.primary)
+                        )
+                    )
+            )
+            Row(Modifier.fillMaxSize()) {
+                listOf("foryou" to "For You", "following" to "Following").forEach { (mode, label) ->
+                    val selected = feedMode == mode
+                    Box(
+                        Modifier.weight(1f).fillMaxHeight()
+                            .semantics {
+                                role = androidx.compose.ui.semantics.Role.Tab
+                                this.selected = selected
+                            }
+                            .clickable(onClickLabel = label) { onFeedMode(mode) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            label, color = Color.White, fontSize = 14.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReelSettingSwitch(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onCheckedChange(!checked) }.padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, Modifier.weight(1f), fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun ReelSettingRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -4213,6 +4524,11 @@ fun VerticalVideoFeedDialog(
         dialogContext.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
             .getBoolean("auto_scroll", false)
     }
+    val dialogPrefs = remember(dialogContext) {
+        dialogContext.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
+    }
+    var dialogSoundOn by remember { mutableStateOf(dialogPrefs.getBoolean("reel_sound_on", true)) }
+    var dialogBoost by remember { mutableStateOf(dialogPrefs.getBoolean("loudness_boost", false)) }
     val dialogScope = rememberCoroutineScope()
     LaunchedEffect(Unit) { ReelsConfig.start() }
     val pagerState = rememberPagerState(initialPage = startIndex.coerceIn(videos.indices), pageCount = { videos.size })
@@ -4230,6 +4546,16 @@ fun VerticalVideoFeedDialog(
                     isNext = page == pagerState.currentPage + 1,
                     viewModel = viewModel,
                     autoScroll = autoScroll,
+                    soundOn = dialogSoundOn,
+                    onSoundChange = {
+                        dialogSoundOn = it
+                        dialogPrefs.edit().putBoolean("reel_sound_on", it).apply()
+                    },
+                    loudnessBoost = dialogBoost,
+                    onToggleLoudnessBoost = {
+                        dialogBoost = !dialogBoost
+                        dialogPrefs.edit().putBoolean("loudness_boost", dialogBoost).apply()
+                    },
                     onEnded = {
                         // Stop at the end of this finite list (no wrap).
                         if (autoScroll && pagerState.currentPage == page &&
@@ -4270,6 +4596,14 @@ private fun ImmersiveVideoPage(
     pageKey: Int = 0,
     isNext: Boolean = false,
     autoScroll: Boolean = false,
+    soundOn: Boolean = true,
+    onSoundChange: (Boolean) -> Unit = {},
+    loudnessBoost: Boolean = false,
+    onToggleLoudnessBoost: () -> Unit = {},
+    /** Creator-info bottom padding: clears the floating nav capsule in the feed. */
+    bottomContentPaddingDp: Int = 16,
+    /** ⋮ menu top padding: below the reels header in the feed. */
+    topChromePaddingDp: Int = 62,
     onEnded: () -> Unit = {},
     onNotInterested: () -> Unit = {},
     onOpenOffline: () -> Unit = {},
@@ -4278,16 +4612,10 @@ private fun ImmersiveVideoPage(
     val context = LocalContext.current
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
     val isEmbed = post.videoUrl.isBlank() && post.isEmbedReel
-    // Sound is ON by default (Rakib's request) for native and embed reels;
-    // the mute choice is remembered across reels and app restarts.
-    val soundPrefs = remember(context) {
-        context.getSharedPreferences("convo_reels", android.content.Context.MODE_PRIVATE)
-    }
-    var soundOn by remember { mutableStateOf(soundPrefs.getBoolean("reel_sound_on", true)) }
-    fun setSoundOn(on: Boolean) {
-        soundOn = on
-        soundPrefs.edit().putBoolean("reel_sound_on", on).apply()
-    }
+    // Sound is ON by default (Rakib's request); state is lifted to the feed
+    // (v7.2) so header settings, ⋮ menu and every player stay in sync.
+    fun setSoundOn(on: Boolean) = onSoundChange(on)
+    var embedFailed by remember(post.id) { mutableStateOf(false) }
     val embedMuted = !soundOn
     var showOverflow by remember(post.id) { mutableStateOf(false) }
     val savedPostIds by viewModel.savedPostIds.collectAsState()
@@ -4332,24 +4660,70 @@ private fun ImmersiveVideoPage(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var heartBurst by remember(post.id) { mutableStateOf(0) }
+    // Audio focus (v7.2 sound fix): while this reel is active with sound on,
+    // hold media audio focus so other apps duck/stop instead of this reel
+    // playing quietly under them. A permanent loss (e.g. a call) pauses via
+    // user-intent state; transient ducking is left to the system.
+    DisposableEffect(isActive, soundOn, post.id) {
+        if (!isActive || !soundOn) return@DisposableEffect onDispose { }
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE)
+            as? android.media.AudioManager
+        val listener = android.media.AudioManager.OnAudioFocusChangeListener { change ->
+            if (change == android.media.AudioManager.AUDIOFOCUS_LOSS &&
+                activeNow.value && !userPausedNow.value
+            ) isPaused = true
+        }
+        val request = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(listener)
+                .build()
+        } else null
+        runCatching {
+            if (request != null) audioManager?.requestAudioFocus(request)
+            else audioManager?.requestAudioFocus(
+                listener, android.media.AudioManager.STREAM_MUSIC,
+                android.media.AudioManager.AUDIOFOCUS_GAIN
+            )
+        }
+        onDispose {
+            runCatching {
+                if (request != null) audioManager?.abandonAudioFocusRequest(request)
+                else audioManager?.abandonAudioFocus(listener)
+            }
+        }
+    }
+    // Optional loudness boost (⋮ menu): capped +6 dB on the output mix with
+    // the enhancer's limiter, only while this reel is active. Device
+    // dependent — on some phones session 0 is a no-op; never distorts by
+    // design (gain is capped and released as soon as the reel leaves).
+    DisposableEffect(isActive, loudnessBoost, soundOn, post.id) {
+        if (!isActive || !loudnessBoost || !soundOn) return@DisposableEffect onDispose { }
+        val enhancer = runCatching {
+            android.media.audiofx.LoudnessEnhancer(0).apply {
+                setTargetGain(600)
+                enabled = true
+            }
+        }.getOrNull()
+        onDispose {
+            runCatching { enhancer?.enabled = false; enhancer?.release() }
+        }
+    }
     var comment by remember(post.id) { mutableStateOf("") }
     var replyingToComment by remember(post.id) { mutableStateOf<PostComment?>(null) }
     var showComments by remember(post.id) { mutableStateOf(false) }
-    var showDescription by remember(post.id) { mutableStateOf(false) }
     var horizontalDrag by remember(post.id) { mutableFloatStateOf(0f) }
-    var optimisticReaction by remember(post.id) { mutableStateOf<Boolean?>(null) }
     val currentUser by viewModel.currentUserState.collectAsState()
     val commentUsers by viewModel.usersState.collectAsState()
-    val sentRequests by viewModel.sentFriendRequestIds.collectAsState()
-    val isFriend = owner?.let { currentUser?.friends?.contains(it.uid) == true } ?: false
-    val requested = owner?.let { sentRequests.contains("${currentUser?.uid}_${it.uid}") } ?: false
-    val serverReacted = post.reactions.containsKey(currentUser?.uid.orEmpty())
-    val reacted = optimisticReaction ?: serverReacted
-    val displayedReactionCount = (post.reactions.size + when {
-        optimisticReaction == true && !serverReacted -> 1
-        optimisticReaction == false && serverReacted -> -1
-        else -> 0
-    }).coerceAtLeast(0)
+    val isFollowingCreator = owner?.let { currentUser?.following?.contains(it.uid) == true } ?: false
+    var captionExpanded by remember(post.id) { mutableStateOf(false) }
+    var heartAt by remember(post.id) { mutableStateOf<Offset?>(null) }
+    var lastTapMs by remember(post.id) { mutableLongStateOf(0L) }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         when {
@@ -4381,6 +4755,7 @@ private fun ImmersiveVideoPage(
                 resumeNonce = resumeNonce,
                 onEnded = { handleEnded() },
                 onPlayingChanged = { playing -> if (isActive) handlePlayingChanged(playing) },
+                onFailedChanged = { embedFailed = it },
                 modifier = Modifier.fillMaxSize()
             )
             else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -4401,38 +4776,47 @@ private fun ImmersiveVideoPage(
                 }
             }
         }
-        Box(Modifier.fillMaxWidth().fillMaxHeight(.45f).align(Alignment.BottomCenter).background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .55f)))))
-        // Embed: gesture overlay only left 45% and clear of top/bottom
-        // provider controls (progress/description/volume) so their UI and
-        // our rail both stay clickable. NOTE: TikTok/YouTube embeds have NO
-        // like/comment rail of their own — Convo rail below provides it.
-        Box(
-            Modifier.align(Alignment.CenterStart)
-                .padding(top = if (isEmbed) 120.dp else 0.dp, bottom = if (isEmbed) 190.dp else 0.dp)
-                .fillMaxHeight()
-                .fillMaxWidth(if (isEmbed) .45f else 1f)
+        Box(Modifier.fillMaxWidth().fillMaxHeight(.5f).align(Alignment.BottomCenter).background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .68f)))))
+        // v7.2 tap fix. Root cause before: the embed gesture overlay covered
+        // only the left 45% of the screen, so a centre tap fell through to
+        // the provider iframe — YouTube/TikTok paused themselves, the bridge
+        // reported "paused" while user intent was still "playing", and the
+        // auto-resume logic immediately force-played again. Now one
+        // full-screen overlay owns every tap (provider controls are replaced
+        // by the ⋮ menu; the diagnostic card lifts the overlay via
+        // embedFailed so Retry stays tappable). Single tap toggles pause
+        // instantly; a second tap within 300 ms toggles it back and shows
+        // the heart — visual only, no like is sent or saved anywhere.
+        if (!embedFailed) Box(
+            Modifier.fillMaxSize()
                 .pointerInput(post.id) {
-            detectTapGestures(
-                onTap = { isPaused = !isPaused },
-                onDoubleTap = {
-                    heartBurst++
-                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                    if (!reacted) {
-                        optimisticReaction = true
-                        viewModel.reactToPost(post.id, "❤️")
-                    }
+                    detectTapGestures(
+                        onTap = { offset ->
+                            val now = System.currentTimeMillis()
+                            val isDoubleTap = now - lastTapMs < 300L
+                            lastTapMs = if (isDoubleTap) 0L else now
+                            isPaused = !isPaused
+                            if (isDoubleTap) {
+                                heartAt = offset
+                                heartBurst++
+                                haptic.performHapticFeedback(
+                                    androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress
+                                )
+                            }
+                        }
+                    )
                 }
-            )
-        }.pointerInput(post.id, owner?.uid) {
-            detectHorizontalDragGestures(
-                onHorizontalDrag = { _, amount -> horizontalDrag += amount },
-                onDragCancel = { horizontalDrag = 0f },
-                onDragEnd = {
-                    if (horizontalDrag < -90f) owner?.let(onProfileSelected)
-                    horizontalDrag = 0f
+                .pointerInput(post.id, owner?.uid) {
+                    detectHorizontalDragGestures(
+                        onHorizontalDrag = { _, amount -> horizontalDrag += amount },
+                        onDragCancel = { horizontalDrag = 0f },
+                        onDragEnd = {
+                            if (horizontalDrag < -90f) owner?.let(onProfileSelected)
+                            horizontalDrag = 0f
+                        }
+                    )
                 }
-            )
-        })
+        )
         AnimatedVisibility(
             visible = isPaused && !providerPlaying,
             modifier = Modifier.align(Alignment.Center)
@@ -4443,18 +4827,50 @@ private fun ImmersiveVideoPage(
                 contentAlignment = Alignment.Center
             ) { Icon(Icons.Default.PlayArrow, "Paused • থামানো", tint = Color.White, modifier = Modifier.size(34.dp)) }
         }
-        if (heartBurst > 0) {
-            val burstScale = remember(heartBurst) { Animatable(0.4f) }
+        if (heartBurst > 0 && heartAt != null) {
+            val burstScale = remember(heartBurst) { Animatable(0.3f) }
             val burstAlpha = remember(heartBurst) { Animatable(1f) }
+            val burstRise = remember(heartBurst) { Animatable(0f) }
             LaunchedEffect(heartBurst) {
-                burstScale.animateTo(1.25f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium))
-                burstAlpha.animateTo(0f, tween(350))
+                burstScale.animateTo(1.2f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium))
+                burstRise.animateTo(-46f, tween(520))
+                burstAlpha.animateTo(0f, tween(380))
             }
-            Icon(
-                Icons.Default.Favorite, null, tint = Color(0xFFFF3F69),
-                modifier = Modifier.align(Alignment.Center).size(92.dp)
-                    .graphicsLayer { scaleX = burstScale.value; scaleY = burstScale.value; alpha = burstAlpha.value }
-            )
+            val density = androidx.compose.ui.platform.LocalDensity.current
+            val heartSizePx = with(density) { 96.dp.toPx() }
+            Box(
+                Modifier.offset {
+                    androidx.compose.ui.unit.IntOffset(
+                        (heartAt!!.x - heartSizePx / 2).toInt(),
+                        (heartAt!!.y - heartSizePx / 2 + burstRise.value).toInt()
+                    )
+                }.size(96.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier.size(96.dp).graphicsLayer {
+                        scaleX = burstScale.value * 1.35f; scaleY = burstScale.value * 1.35f
+                        alpha = burstAlpha.value * .35f
+                    }.border(2.dp, Color(0xFFFF7AA2), CircleShape)
+                )
+                Icon(
+                    Icons.Default.Favorite, null, tint = Color(0xFFFF3F69),
+                    modifier = Modifier.size(84.dp).graphicsLayer {
+                        scaleX = burstScale.value; scaleY = burstScale.value
+                        alpha = burstAlpha.value; shadowElevation = 24f
+                    }
+                )
+                Icon(
+                    Icons.Default.Favorite, null, tint = Color.White.copy(alpha = .85f),
+                    modifier = Modifier.size(30.dp).offset(x = (-26).dp, y = (-30).dp)
+                        .graphicsLayer { alpha = burstAlpha.value }
+                )
+                Icon(
+                    Icons.Default.Favorite, null, tint = Color(0xFFFFB3C6),
+                    modifier = Modifier.size(22.dp).offset(x = 30.dp, y = (-22).dp)
+                        .graphicsLayer { alpha = burstAlpha.value }
+                )
+            }
         }
         // Muted indicator only (sound is ON by default; top capsule in the
         // feed header + overflow menu control mute). No permanent Sound chip.
@@ -4462,7 +4878,7 @@ private fun ImmersiveVideoPage(
             Surface(
                 onClick = { setSoundOn(true) },
                 shape = CircleShape, color = Color.Black.copy(alpha = .45f),
-                modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = 58.dp)
+                modifier = Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars).padding(top = (topChromePaddingDp + 6).dp)
             ) {
                 Row(
                     Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
@@ -4475,62 +4891,14 @@ private fun ImmersiveVideoPage(
             }
         }
 
-        // Convo rail on EVERY reel: provider embeds render no like/comment
-        // buttons at all, so hiding this left embeds with no way to react.
-        Column(
-            Modifier.align(Alignment.BottomEnd).windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(end = 8.dp, bottom = 64.dp)
-                .background(Color.Black.copy(alpha = .42f), RoundedCornerShape(28.dp))
-                .border(1.dp, Color.White.copy(alpha = .16f), RoundedCornerShape(28.dp))
-                .padding(horizontal = 4.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            if (!isEmbed) owner?.let { person ->
-                Box(contentAlignment = Alignment.BottomCenter) {
-                    AsyncImage(
-                        person.profileImageUrl.ifBlank { null }, person.name,
-                        error = painterResource(R.drawable.img_app_logo),
-                        modifier = Modifier.size(38.dp).clip(CircleShape).border(2.dp, Color.White, CircleShape).clickable { onProfileSelected(person) }
-                    )
-                    if (person.uid != currentUser?.uid && !isFriend) {
-                        Box(Modifier.offset(y = 7.dp).size(18.dp).clip(CircleShape).background(Color(0xFFFF315F)).clickable { if (requested) viewModel.cancelFriendRequest(person.uid) else viewModel.sendFriendRequest(person) }, contentAlignment = Alignment.Center) {
-                            Icon(if (requested) Icons.Default.Check else Icons.Default.Add, "Follow", tint = Color.White, modifier = Modifier.size(13.dp))
-                        }
-                    }
-                }
-            }
-            ReelSideAction(
-                if (reacted) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
-                displayedReactionCount.toString(),
-                if (reacted) Color(0xFFFF3F69) else Color.White,
-                popTrigger = reacted
-            ) {
-                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
-                optimisticReaction = !reacted
-                viewModel.reactToPost(post.id, "❤️") {
-                    optimisticReaction = null
-                    Toast.makeText(context, "Like হয়নি — আবার চেষ্টা করুন", Toast.LENGTH_SHORT).show()
-                }
-            }
-            ReelSideAction(Icons.Outlined.ChatBubbleOutline, post.comments.size.toString()) { showComments = true }
-            ReelSideAction(Icons.Default.Share, "Share") {
-                val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
-                val shareText = listOf(
-                    post.title.ifBlank { post.text },
-                    deepLink
-                ).filter { it.isNotBlank() }.distinct().joinToString("\n")
-                context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
-            }
-            if (!isEmbed) ReelSideAction(Icons.Default.Download, "Download") {
-                val msg = com.example.data.OfflineReels.downloadOne(context, post)
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-            }
-        }
-        // ⋮ menu at the TOP (Rakib): one menu for native + embed reels.
+        // v7.2: no side like/comment/share rail — clean video like the
+        // reference. Every action lives in the ⋮ menu below.
+        // ⋮ menu top-right (reference): every reel action lives here now
+        // that the side rail is gone — comment/share/save/download-or-
+        // bookmark/offline/report/mute/boost, native and embed alike.
         Box(
             Modifier.align(Alignment.TopEnd).windowInsetsPadding(WindowInsets.statusBars)
-                .padding(top = 62.dp, end = 10.dp)
+                .padding(top = topChromePaddingDp.dp, end = 12.dp)
         ) {
             IconButton(
                 onClick = { showOverflow = true },
@@ -4542,28 +4910,60 @@ private fun ImmersiveVideoPage(
             }
             DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
                 DropdownMenuItem(
-                    text = { Text(if (isSaved) "Saved • সেভ করা" else "Save • সেভ করুন") },
+                    text = { Text("Comments (${post.comments.size}) • কমেন্ট") },
+                    leadingIcon = { Icon(Icons.Outlined.ChatBubbleOutline, null) },
+                    onClick = {
+                        showOverflow = false
+                        ReelSignalStore.recordInteraction(context, post, 0.5)
+                        showComments = true
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Share • শেয়ার") },
+                    leadingIcon = { Icon(Icons.Default.Share, null) },
+                    onClick = {
+                        showOverflow = false
+                        ReelSignalStore.recordInteraction(context, post, 0.8)
+                        val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                        val shareText = listOf(post.title.ifBlank { post.text }, deepLink)
+                            .filter { it.isNotBlank() }.distinct().joinToString("\n")
+                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text(if (isSaved) "Saved • সেভ করা আছে" else "Save • সেভ করুন") },
                     leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder, null) },
                     onClick = {
                         showOverflow = false
+                        if (!isSaved) ReelSignalStore.recordInteraction(context, post, 0.8)
                         viewModel.toggleSavedPost(post.id)
                         Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
                     }
                 )
                 if (!isEmbed) DropdownMenuItem(
-                    text = { Text("Download • ডাউনলোড") },
+                    text = { Text("Download • ডাউনলোড (offline)") },
                     leadingIcon = { Icon(Icons.Default.Download, null) },
                     onClick = {
                         showOverflow = false
                         Toast.makeText(context, com.example.data.OfflineReels.downloadOne(context, post), Toast.LENGTH_LONG).show()
                     }
                 ) else DropdownMenuItem(
-                    text = { Text("Download হয় না — TikTok/YouTube নিয়মে নিষেধ, Save করে রাখুন", fontSize = 12.sp) },
-                    leadingIcon = { Icon(Icons.Default.Download, null) },
+                    // Embeds are never downloaded/re-hosted (provider rules);
+                    // the honest offline path is a bookmark + the reason.
+                    text = {
+                        Text(
+                            "Offline bookmark • ${post.providerName.ifBlank { "TikTok/YouTube" }} ভিডিও তাদের নিয়মে download হয় না — Save করে রাখুন, net এলে চলবে",
+                            fontSize = 12.sp
+                        )
+                    },
+                    leadingIcon = { Icon(Icons.Outlined.BookmarkBorder, null) },
                     onClick = {
                         showOverflow = false
-                        if (!isSaved) viewModel.toggleSavedPost(post.id)
-                        Toast.makeText(context, "Save করা হয়েছে • Saved", Toast.LENGTH_SHORT).show()
+                        if (!isSaved) {
+                            viewModel.toggleSavedPost(post.id)
+                            ReelSignalStore.recordInteraction(context, post, 0.8)
+                        }
+                        Toast.makeText(context, "Bookmark করা হয়েছে • Saved — download provider নিয়মে নিষেধ", Toast.LENGTH_LONG).show()
                     }
                 )
                 if (post.sourceUrl.isNotBlank()) DropdownMenuItem(
@@ -4572,17 +4972,6 @@ private fun ImmersiveVideoPage(
                     onClick = {
                         showOverflow = false
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl))) }
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Share Convo link • শেয়ার") },
-                    leadingIcon = { Icon(Icons.Default.Share, null) },
-                    onClick = {
-                        showOverflow = false
-                        val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
-                        val shareText = listOf(post.title.ifBlank { post.text }, deepLink)
-                            .filter { it.isNotBlank() }.distinct().joinToString("\n")
-                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
                     }
                 )
                 DropdownMenuItem(
@@ -4602,6 +4991,19 @@ private fun ImmersiveVideoPage(
                     onClick = { showOverflow = false; setSoundOn(!soundOn) }
                 )
                 DropdownMenuItem(
+                    text = { Text(if (loudnessBoost) "Loudness boost OFF • বুস্ট বন্ধ" else "Loudness boost • শব্দ জোরে") },
+                    leadingIcon = { Icon(Icons.Default.GraphicEq, null) },
+                    onClick = {
+                        showOverflow = false
+                        onToggleLoudnessBoost()
+                        Toast.makeText(
+                            context,
+                            if (!loudnessBoost) "Boost ON • শব্দ একটু জোরে হবে" else "Boost OFF",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+                DropdownMenuItem(
                     text = { Text("Offline videos • অফলাইন ভিডিও") },
                     leadingIcon = { Icon(Icons.Default.Download, null) },
                     onClick = { showOverflow = false; onOpenOffline() }
@@ -4612,12 +5014,12 @@ private fun ImmersiveVideoPage(
                     onClick = { showOverflow = false; onOpenSearch() }
                 )
                 DropdownMenuItem(
-                    text = { Text("Not interested") },
+                    text = { Text("Not interested • আগ্রহ নেই") },
                     leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
                     onClick = { showOverflow = false; onNotInterested() }
                 )
                 DropdownMenuItem(
-                    text = { Text("Report") },
+                    text = { Text("Report • রিপোর্ট") },
                     leadingIcon = { Icon(Icons.Default.Flag, null) },
                     onClick = {
                         showOverflow = false
@@ -4629,38 +5031,139 @@ private fun ImmersiveVideoPage(
             }
         }
 
+        // Creator info (reference): avatar + name + verified + Follow pill,
+        // caption with See more/less, above the floating nav capsule.
         Column(
-            Modifier.align(Alignment.BottomStart).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars)
-                .padding(start = 16.dp, end = 76.dp, bottom = 16.dp)
+            Modifier.align(Alignment.BottomStart).fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .padding(start = 16.dp, end = 16.dp, bottom = bottomContentPaddingDp.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(post.senderName, color = Color.White, fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.titleMedium)
-                if (post.feeling.isNotBlank()) Text("  • ${post.feeling}", color = Color.White.copy(alpha = .72f))
+            val creatorName = when {
+                isEmbed && post.authorName.isNotBlank() -> post.authorName
+                post.senderName.isNotBlank() -> post.senderName
+                else -> owner?.name.orEmpty().ifBlank { "Convo" }
             }
-            if (post.isAdminReel || post.provider.isNotBlank()) {
-                // Attribution for imported reels: provider + original creator.
-                val attribution = listOf(
-                    post.providerName.ifBlank { ReelLinks.label(post.provider) },
-                    post.authorName
-                ).filter { it.isNotBlank() }.joinToString(" • ")
-                if (attribution.isNotBlank()) {
-                    Surface(shape = RoundedCornerShape(99.dp), color = Color.White.copy(alpha = .16f), modifier = Modifier.padding(vertical = 3.dp)) {
-                        Text(
-                            "▶ $attribution",
-                            color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis
+            val creatorAvatar = owner?.profileImageUrl?.ifBlank { null }
+                ?: post.senderProfilePic.ifBlank { null }
+            val verified = owner != null && (owner.role == "moderator" || owner.staffRole == "sub_admin" ||
+                (owner.isPremium && (owner.premiumPlan == "lifetime" || owner.premiumUntil > System.currentTimeMillis())))
+            val textShadow = Shadow(Color.Black.copy(alpha = .65f), Offset(0f, 2f), 6f)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AsyncImage(
+                    model = creatorAvatar,
+                    contentDescription = creatorName,
+                    error = painterResource(R.drawable.img_app_logo),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(52.dp).clip(CircleShape)
+                        .border(
+                            2.dp,
+                            Brush.linearGradient(listOf(Color(0xFF4FC3F7), Color(0xFFB388FF))),
+                            CircleShape
                         )
+                        .clickable(enabled = owner != null) { owner?.let(onProfileSelected) }
+                )
+                Spacer(Modifier.width(10.dp))
+                Column {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            creatorName, color = Color.White, fontWeight = FontWeight.ExtraBold,
+                            style = MaterialTheme.typography.titleMedium.copy(shadow = textShadow),
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable(enabled = owner != null) { owner?.let(onProfileSelected) }
+                        )
+                        if (verified) {
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                Icons.Default.Verified, "Verified • যাচাই করা",
+                                tint = Color(0xFF2EA6FF), modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        if (post.feeling.isNotBlank()) {
+                            Text(
+                                "  • ${post.feeling}", color = Color.White.copy(alpha = .8f),
+                                style = MaterialTheme.typography.bodyMedium.copy(shadow = textShadow),
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    // Follow uses the existing follow system; embed creators
+                    // are not Convo users, so they get the provider chip
+                    // instead of a misleading Follow button.
+                    if (!isEmbed && owner != null && owner.uid != currentUser?.uid) {
+                        val person = owner
+                        Surface(
+                            onClick = {
+                                if (!isFollowingCreator) {
+                                    ReelSignalStore.recordInteraction(context, post, 1.2)
+                                }
+                                viewModel.toggleFollow(person)
+                            },
+                            shape = CircleShape,
+                            color = if (isFollowingCreator) Color.White.copy(alpha = .22f)
+                                else Color.Black.copy(alpha = .45f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = .35f))
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    if (isFollowingCreator) Icons.Default.Check else Icons.Default.PlayArrow,
+                                    null, tint = Color.White, modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (isFollowingCreator) "Following" else "Follow",
+                                    color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    } else if (post.isAdminReel || post.provider.isNotBlank()) {
+                        val attribution = listOf(
+                            post.providerName.ifBlank { ReelLinks.label(post.provider) },
+                            post.authorName
+                        ).filter { it.isNotBlank() }.joinToString(" • ")
+                        if (attribution.isNotBlank()) {
+                            Surface(shape = CircleShape, color = Color.White.copy(alpha = .16f)) {
+                                Text(
+                                    "▶ $attribution",
+                                    color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
                     }
                 }
             }
-            if (post.title.isNotBlank() && post.title != post.text) Text(post.title, color = Color.White, fontWeight = FontWeight.Bold)
-            if (post.text.isNotBlank()) Text(
-                post.text, color = Color.White.copy(alpha = .88f), maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.clickable { showDescription = true }
-            )
-            if (post.tags.isNotEmpty()) Text(post.tags.joinToString(" ") { "#$it" }, color = Color(0xFFB9A8FF), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            val caption = listOf(post.title, post.text)
+                .filter { it.isNotBlank() }.distinct().joinToString("\n")
+            if (caption.isNotBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    caption, color = Color.White,
+                    style = MaterialTheme.typography.bodyLarge.copy(shadow = textShadow),
+                    maxLines = if (captionExpanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (caption.length > 90 || caption.contains('\n')) {
+                    Text(
+                        if (captionExpanded) "See less" else "See more",
+                        color = Color(0xFFC4A8FF), fontWeight = FontWeight.Bold, fontSize = 14.sp,
+                        style = MaterialTheme.typography.bodyMedium.copy(shadow = textShadow),
+                        modifier = Modifier.clickable { captionExpanded = !captionExpanded }
+                            .padding(vertical = 2.dp)
+                    )
+                }
+            }
+            if (post.tags.isNotEmpty()) {
+                Text(
+                    post.tags.joinToString(" ") { "#$it" }, color = Color(0xFFB9A8FF),
+                    style = MaterialTheme.typography.bodyMedium.copy(shadow = textShadow),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 
@@ -4724,25 +5227,8 @@ private fun ImmersiveVideoPage(
                     Spacer(Modifier.width(6.dp))
                     OutlinedTextField(comment, { comment = it.take(600) }, modifier = Modifier.weight(1f), placeholder = { Text(if(replyingToComment==null)"Add a comment…" else "Write a reply…") }, maxLines = 3, shape = RoundedCornerShape(24.dp))
                     CommentStickerToggle(reelStickersOpen) { reelStickersOpen = !reelStickersOpen }
-                    FilledIconButton(onClick = { if (comment.isNotBlank()) { val target=replyingToComment; val sent=comment.trim(); comment = ""; replyingToComment=null; viewModel.commentOnPost(post.id, sent, target?.commentId.orEmpty(), target?.senderName.orEmpty()) { comment = sent; Toast.makeText(context, "Comment হয়নি — আবার পাঠান", Toast.LENGTH_SHORT).show() } } }) { Icon(Icons.Default.Send, "Send") }
+                    FilledIconButton(onClick = { if (comment.isNotBlank()) { val target=replyingToComment; val sent=comment.trim(); comment = ""; replyingToComment=null; ReelSignalStore.recordInteraction(context, post, 0.8); viewModel.commentOnPost(post.id, sent, target?.commentId.orEmpty(), target?.senderName.orEmpty()) { comment = sent; Toast.makeText(context, "Comment হয়নি — আবার পাঠান", Toast.LENGTH_SHORT).show() } } }) { Icon(Icons.Default.Send, "Send") }
                 }
-            }
-        }
-    }
-    if (showDescription) {
-        val descriptionSheet = rememberModalBottomSheetState(skipPartiallyExpanded = false)
-        ModalBottomSheet(
-            onDismissRequest = { showDescription = false },
-            sheetState = descriptionSheet,
-            dragHandle = { BottomSheetDefaults.DragHandle() },
-            containerColor = MaterialTheme.colorScheme.surface,
-            shape = RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp)
-        ) {
-            Column(Modifier.fillMaxWidth().heightIn(min = 260.dp, max = 460.dp).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
-                Text(post.title.ifBlank { post.senderName }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold)
-                Spacer(Modifier.height(8.dp)); Text(post.text, style = MaterialTheme.typography.bodyLarge)
-                if (post.tags.isNotEmpty()) { Spacer(Modifier.height(14.dp)); Text(post.tags.joinToString(" ") { "#$it" }, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold) }
-                Spacer(Modifier.height(14.dp)); Text("${post.reactions.size} reactions • ${post.comments.size} comments • ${post.viewsCount} views", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
@@ -4852,33 +5338,6 @@ private fun AnimatedGlobalNotice(title: String, body: String, onDismiss: () -> U
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun ReelSideAction(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    tint: Color = Color.White,
-    popTrigger: Boolean? = null,
-    onClick: () -> Unit
-) {
-    // Pop animation when like/save toggles on.
-    val pop = remember { Animatable(1f) }
-    LaunchedEffect(popTrigger) {
-        if (popTrigger == true) {
-            pop.snapTo(1.35f)
-            pop.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium))
-        }
-    }
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(0.dp)) {
-        IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
-            Icon(
-                icon, "$label action", tint = tint,
-                modifier = Modifier.size(24.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value }
-            )
-        }
-        Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 

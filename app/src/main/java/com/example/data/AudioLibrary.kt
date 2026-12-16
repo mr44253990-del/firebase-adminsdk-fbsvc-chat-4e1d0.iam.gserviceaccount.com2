@@ -21,7 +21,7 @@ data class AudioTrack(
     val artist: String = "",
     val url: String = "",
     val artwork: String = "",
-    /** "audius" | "itunes" | "radio" | "deezer" | "openverse" | "jamendo" | "freesound" | "archive" | "wikimedia" */
+    /** "audius" | "itunes" | "radio" | "deezer" | "openverse" | "jamendo" | "freesound" | "archive" | "wikimedia" | "fma" | "musopen" | "netlabels" */
     val source: String = "",
     val durationSec: Int = 0
 )
@@ -35,12 +35,28 @@ data class AudioTrack(
  *  - Jamendo / Freesound — full tracks / sounds, need the free key the admin enters
  *  - Internet Archive — Creative Commons audio, full files (no key, v7.0)
  *  - Wikimedia Commons — freely licensed audio files (no key, v7.0)
+ *  - Free Music Archive — its CC catalogue as mirrored in the Internet Archive
+ *    `freemusicarchive` collection (no key, v7.2; the FMA site API needs a key)
+ *  - Musopen — public-domain / CC classical recordings held on the Internet
+ *    Archive (no key, v7.2; musopen.org itself has no public API)
+ *  - Netlabels — Creative Commons netlabel releases in the Internet Archive
+ *    `netlabels` collection (no key, v7.2)
+ * Checked and NOT added (v7.2): ccMixter's keyless JSON API works, but its
+ * audio files answer 403 to direct requests, so tracks would not play;
+ * Pixabay Music and Bensound have no official audio API to build on.
  * Bangla/Hindi first (v7.0): empty-query trending is biased to Bangla/Hindi per catalogue and
  * [searchAll] boosts Bangla/Hindi-looking tracks. Nothing is uploaded: a post or story only
  * stores the stream address and the track details.
  */
 object AudioLibraryApi {
-    private val http by lazy { OkHttpClient.Builder().callTimeout(15, TimeUnit.SECONDS).build() }
+    // Tight timeouts (v7.2): one slow catalogue must not hold the whole list.
+    private val http by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
     private val radioHosts = listOf("https://de1.api.radio-browser.info", "https://nl1.api.radio-browser.info", "https://at1.api.radio-browser.info")
 
     private fun get(url: String): String? = runCatching {
@@ -62,6 +78,14 @@ object AudioLibraryApi {
             "freesound" -> freesound(query.trim(), config)
             "archive" -> archive(query.trim())
             "wikimedia" -> wikimedia(query.trim())
+            "fma" -> archiveCollection("fma", "collection:freemusicarchive", query.trim())
+            "musopen" -> archiveCollection(
+                "musopen",
+                "(creator:musopen OR subject:musopen OR title:musopen)",
+                query.trim(),
+                licenseClause = "(licenseurl:*creativecommons* OR licenseurl:*publicdomain*)"
+            )
+            "netlabels" -> archiveCollection("netlabels", "collection:netlabels", query.trim())
             else -> emptyList()
         }
     }
@@ -72,18 +96,49 @@ object AudioLibraryApi {
      * Mood/genre words are expanded to English tags for the tag-friendly catalogues only;
      * iTunes/Deezer/Radio keep the user's own words, where extra tags would narrow to nothing.
      */
-    suspend fun searchAll(sources: List<String>, query: String, config: FlagshipConfig): List<AudioTrack> = kotlinx.coroutines.coroutineScope {
+    suspend fun searchAll(sources: List<String>, query: String, config: FlagshipConfig): List<AudioTrack> =
+        searchAllProgressive(sources, query, config) { }
+
+    /**
+     * [searchAll] with progressive results (v7.2): every catalogue is fetched in
+     * parallel with its own timeout, and [onProgress] receives the merged,
+     * re-ranked list each time one more catalogue lands — fast catalogues paint
+     * first instead of waiting for the slowest. The final list is returned.
+     */
+    suspend fun searchAllProgressive(
+        sources: List<String>,
+        query: String,
+        config: FlagshipConfig,
+        onProgress: (List<AudioTrack>) -> Unit
+    ): List<AudioTrack> = kotlinx.coroutines.coroutineScope {
         val expanded = expandQuery(query)
-        val lists = sources.map { s ->
+        val landed = java.util.Collections.synchronizedList(ArrayList<List<AudioTrack>>())
+        val jobs = sources.map { s ->
             async {
                 val q = if (s in tagFriendlySources) expanded else query
-                runCatching { search(s, q, config) }.getOrDefault(emptyList()).take(12)
+                val list = kotlinx.coroutines.withTimeoutOrNull(PER_SOURCE_TIMEOUT_MS) {
+                    runCatching { search(s, q, config) }.getOrDefault(emptyList())
+                }.orEmpty().take(12)
+                if (list.isNotEmpty()) {
+                    val snapshot = synchronized(landed) { landed.add(list); ArrayList(landed) }
+                    runCatching { onProgress(mergeRanked(snapshot, query)) }
+                }
+                list
             }
-        }.map { it.await() }
+        }
+        val lists = jobs.map { it.await() }
+        mergeRanked(lists, query)
+    }
+
+    /** Per-catalogue cap inside the mixed list; a slower catalogue is simply left out. */
+    private const val PER_SOURCE_TIMEOUT_MS = 12_000L
+
+    /** Interleave catalogues so each gets its share, dedupe, then Bangla/Hindi + match ranking. */
+    private fun mergeRanked(lists: List<List<AudioTrack>>, query: String): List<AudioTrack> {
         val out = ArrayList<AudioTrack>()
         val longest = lists.maxOfOrNull { it.size } ?: 0
         for (i in 0 until longest) lists.forEach { list -> list.getOrNull(i)?.let(out::add) }
-        out.distinctBy { it.id }.sortedByDescending { rankScore(it, query) }
+        return out.distinctBy { it.id }.sortedByDescending { rankScore(it, query) }
     }
 
     /** Catalogues whose search understands mood/genre tags well enough for [expandQuery]. */
@@ -292,29 +347,67 @@ object AudioLibraryApi {
             // lectures and recitations, not music (verified against the live API).
             "((title:(bangla OR bengali) AND (title:(song OR music OR gaan) OR subject:(music OR songs))) OR title:(hindi song))"
         } else {
-            // Strip Lucene syntax from user input; keep words (incl. Bengali script).
-            val cleaned = query.replace(Regex("[+\\-!(){}\\[\\]^\"~*?:\\\\/]"), " ").trim()
-            if (cleaned.isBlank()) return emptyList()
-            "($cleaned)"
+            archiveSearchTerms(query) ?: return emptyList()
         }
-        val q = "$terms AND mediatype:audio AND licenseurl:*creativecommons*"
-        val sort = if (trending) "&sort%5B%5D=${enc("downloads desc")}" else ""
+        return archiveQuery("archive", terms, sortByDownloads = trending, rows = 20, take = 10)
+    }
+
+    /**
+     * One named Internet Archive collection as its own catalogue (v7.2, no key):
+     * Free Music Archive (`collection:freemusicarchive`, ~8k CC tracks), Musopen's
+     * public-domain/CC classical recordings, and CC netlabel releases
+     * (`collection:netlabels`). Same licence filter and playable-file resolution
+     * as [archive]; empty query = most-downloaded in the collection. Fewer
+     * candidates than [archive] because three of these run inside "All".
+     */
+    private suspend fun archiveCollection(
+        source: String,
+        collectionClause: String,
+        query: String,
+        licenseClause: String = "licenseurl:*creativecommons*"
+    ): List<AudioTrack> {
+        val terms = if (query.isBlank()) {
+            collectionClause
+        } else {
+            val cleaned = archiveSearchTerms(query) ?: return emptyList()
+            "$collectionClause AND $cleaned"
+        }
+        return archiveQuery(source, terms, sortByDownloads = query.isBlank(), rows = 14, take = 8, licenseClause = licenseClause)
+    }
+
+    /** User words as a Lucene group, syntax stripped (Bengali script kept); null when nothing usable remains. */
+    private fun archiveSearchTerms(query: String): String? {
+        val cleaned = query.replace(Regex("[+\\-!(){}\\[\\]^\"~*?:\\\\/]"), " ").trim()
+        return if (cleaned.isBlank()) null else "($cleaned)"
+    }
+
+    /** Shared Archive advancedsearch + parallel playable-file resolution for [archive]/[archiveCollection]. */
+    private suspend fun archiveQuery(
+        source: String,
+        terms: String,
+        sortByDownloads: Boolean,
+        rows: Int,
+        take: Int,
+        licenseClause: String = "licenseurl:*creativecommons*"
+    ): List<AudioTrack> {
+        val q = "$terms AND mediatype:audio AND $licenseClause"
+        val sort = if (sortByDownloads) "&sort%5B%5D=${enc("downloads desc")}" else ""
         val url = "https://archive.org/advancedsearch.php?q=${enc(q)}" +
             "&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=downloads" +
-            "$sort&rows=20&page=1&output=json"
+            "$sort&rows=$rows&page=1&output=json"
         val docs = get(url)?.let {
             runCatching { JSONObject(it).optJSONObject("response")?.optJSONArray("docs") }.getOrNull()
         } ?: return emptyList()
         val candidates = List(docs.length()) { i -> docs.optJSONObject(i) }.filterNotNull()
             .filter { it.optString("identifier").isNotBlank() }
         return kotlinx.coroutines.coroutineScope {
-            candidates.map { doc -> async { runCatching { archiveTrack(doc) }.getOrNull() } }
-                .map { it.await() }.filterNotNull().take(10)
+            candidates.map { doc -> async { runCatching { archiveTrack(doc, source) }.getOrNull() } }
+                .map { it.await() }.filterNotNull().take(take)
         }
     }
 
     /** One Archive item -> playable track, or null when it has no mp3/ogg file. */
-    private fun archiveTrack(doc: JSONObject): AudioTrack? {
+    private fun archiveTrack(doc: JSONObject, source: String): AudioTrack? {
         val identifier = doc.optString("identifier")
         val files = get("https://archive.org/metadata/${enc(identifier)}")
             ?.let { runCatching { JSONObject(it).optJSONArray("files") }.getOrNull() } ?: return null
@@ -332,13 +425,20 @@ object AudioLibraryApi {
             else -> doc.optString(key)
         }
         return AudioTrack(
-            id = "archive_$identifier",
+            id = "${source}_$identifier",
             title = textField("title").ifBlank { identifier.replace('_', ' ') },
-            artist = textField("creator").ifBlank { "Internet Archive" },
+            artist = textField("creator").ifBlank {
+                when (source) {
+                    "fma" -> "Free Music Archive"
+                    "musopen" -> "Musopen"
+                    "netlabels" -> "Netlabels"
+                    else -> "Internet Archive"
+                }
+            },
             url = "https://archive.org/download/${android.net.Uri.encode(identifier)}/" +
                 android.net.Uri.encode(fileName, "/"),
             artwork = "https://archive.org/services/img/${android.net.Uri.encode(identifier)}",
-            source = "archive",
+            source = source,
             durationSec = parseArchiveLength(file.optString("length"))
         )
     }
@@ -427,6 +527,9 @@ object AudioLibraryApi {
             put("Audius", audius("love", config).size); put("iTunes", itunes("love", config).size); put("Radio Browser", radio("bbc").size)
             put("Deezer", deezer("love").size); put("Openverse", openverse("piano").size)
             put("Internet Archive", archive("bangla song").size); put("Wikimedia Commons", wikimedia("bangla song").size)
+            put("Free Music Archive", archiveCollection("fma", "collection:freemusicarchive", "piano").size)
+            put("Musopen", archiveCollection("musopen", "(creator:musopen OR subject:musopen OR title:musopen)", "chopin", licenseClause = "(licenseurl:*creativecommons* OR licenseurl:*publicdomain*)").size)
+            put("Netlabels", archiveCollection("netlabels", "collection:netlabels", "ambient").size)
             if (config.audioJamendoClientId.isNotBlank()) put("Jamendo", jamendo("love", config).size)
             if (config.audioFreesoundKey.isNotBlank()) put("Freesound", freesound("piano", config).size)
         }

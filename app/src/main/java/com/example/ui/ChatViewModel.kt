@@ -2242,6 +2242,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             listenToGlobalConfig()
             if (auth.currentUser != null) {
                 val uid = auth.currentUser!!.uid
+                // v7.2: a restored session must re-register the FCM token too, not
+                // only an explicit login — otherwise a rotated/dead token stays in
+                // Firestore and push notifications silently stop arriving.
+                retrieveFCMTokenAndStore(uid)
                 loadCurrentUserProfile(uid)
                 setupPresence(uid)
                 loadAllUsers()
@@ -2712,32 +2716,49 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun retrieveFCMTokenAndStore(uid: String) {
+    private fun retrieveFCMTokenAndStore(uid: String, attempt: Int = 0) {
         try {
             FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
-                if (!task.isSuccessful) {
-                    Log.w("FCM_TOKEN", "Fetching FCM registration token failed", task.exception)
+                if (!task.isSuccessful || task.result.isNullOrBlank()) {
+                    Log.w("FCM_TOKEN", "Fetching FCM registration token failed (attempt $attempt)", task.exception)
+                    // One delayed retry: a transient Play-services hiccup at startup
+                    // must not leave this device without a registered token all session.
+                    if (attempt == 0) viewModelScope.launch {
+                        kotlinx.coroutines.delay(6_000)
+                        if (FirebaseAuth.getInstance().currentUser?.uid == uid) retrieveFCMTokenAndStore(uid, 1)
+                    }
                     return@addOnCompleteListener
                 }
                 val token = task.result
                 val firestore = FirebaseFirestore.getInstance()
-                // Recipient routing token is kept on the user profile as requested so an
-                // authenticated sender can include it directly in the Worker POST body.
-                // Private token doc the Worker reads server-side (owner-only rules).
+                val now = System.currentTimeMillis()
+                // Private token doc the Worker reads server-side (owner-only rules),
+                // plus the profile copy as fallback. Both carry the same timestamp so
+                // the Worker can pick whichever copy is newer if one write ever fails.
                 firestore.collection("fcm_tokens").document(uid)
-                    .set(mapOf("token" to token, "updatedAt" to System.currentTimeMillis(), "platform" to "android"), SetOptions.merge())
+                    .set(mapOf("token" to token, "updatedAt" to now, "platform" to "android"), SetOptions.merge())
+                    .addOnFailureListener { e -> Log.w("FCM_TOKEN", "fcm_tokens write failed: ${e.message}") }
                 firestore.collection("users").document(uid)
-                    .update(mapOf("fcmToken" to token, "fcmTokenUpdatedAt" to System.currentTimeMillis()))
+                    .update(mapOf("fcmToken" to token, "fcmTokenUpdatedAt" to now))
                     .addOnSuccessListener {
                         _currentUserState.value = _currentUserState.value?.copy(fcmToken = token)
+                        sharedPrefs.edit().putLong("fcm_token_stored_at_$uid", now).apply()
                     }
+                    .addOnFailureListener { e -> Log.w("FCM_TOKEN", "profile token write failed: ${e.message}") }
             }
         } catch (e: Exception) {
             Log.e("FCM_TOKEN", "Messaging not initialized: ${e.message}")
         }
     }
 
+    /** Re-register the token if it has not been stored in the last 12 hours. */
+    private fun refreshFcmTokenIfStale(uid: String) {
+        val last = sharedPrefs.getLong("fcm_token_stored_at_$uid", 0L)
+        if (System.currentTimeMillis() - last > 12 * 60 * 60 * 1000L) retrieveFCMTokenAndStore(uid)
+    }
+
     private fun loadCurrentUserProfile(uid: String) {
+        refreshFcmTokenIfStale(uid)
         listenStorageRoutingConfig()
         conversationIdsJob?.cancel()
         conversationIdsJob = viewModelScope.launch {
@@ -7178,8 +7199,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 groupRef.update("lastMessage", "${user.name}: $lastMsgText")
                 groupRef.get().addOnSuccessListener { groupDoc ->
                     val members = (groupDoc.get("members") as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+                    val groupName = groupDoc.getString("name") ?: "your group"
+                    val preview = when {
+                        voiceUrl != null -> "Voice message"
+                        imageUrl != null -> "Photo"
+                        else -> text.trim().take(160)
+                    }
                     members.filter { it != user.uid }.forEach { uid ->
-                        createActivityNotification(uid, "group_message", groupId, "sent a message in ${groupDoc.getString("name") ?: "your group"}")
+                        createActivityNotification(uid, "group_message", groupId, "in $groupName: $preview")
                     }
                 }
             }

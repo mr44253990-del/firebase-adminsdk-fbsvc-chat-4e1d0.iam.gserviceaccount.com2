@@ -56,6 +56,44 @@ object CallEngine {
     private val GATEWAY: String get() = com.example.data.WorkerRouter.resolve("calls", com.example.data.WorkerRouter.primary.value.ifBlank { DEFAULT_WORKER }) + "/turn-credentials"
     private val _state = MutableStateFlow(CallState())
     val state: StateFlow<CallState> = _state
+
+    /** Real local/remote voice amplitude (v7.2), sampled from WebRTC stats. */
+    private val _audioLevels = MutableStateFlow(CallAudioLevels())
+    val audioLevels: StateFlow<CallAudioLevels> = _audioLevels
+    private var levelPolling = false
+    private val levelPoll = object : Runnable {
+        override fun run() {
+            if (!levelPolling) return
+            val pc = peer
+            if (pc == null) { levelPolling = false; _audioLevels.value = CallAudioLevels(); return }
+            runCatching {
+                pc.getStats(RTCStatsCollectorCallback { report ->
+                    val (local, remote) = CallAudioLevelMeter.fromReport(report)
+                    val prev = _audioLevels.value
+                    _audioLevels.value = CallAudioLevels(
+                        local = if (_state.value.muted) 0f else CallAudioLevelMeter.smooth(prev.local, local),
+                        remote = CallAudioLevelMeter.smooth(prev.remote, remote)
+                    )
+                })
+            }
+            // ~8 samples/s is plenty for a voice ring and stays cheap on a HOT 40;
+            // the UI interpolates between samples.
+            mainHandler.postDelayed(this, 120L)
+        }
+    }
+
+    private fun startLevelPolling() {
+        if (levelPolling) return
+        levelPolling = true
+        mainHandler.post(levelPoll)
+    }
+
+    private fun stopLevelPolling() {
+        levelPolling = false
+        mainHandler.removeCallbacks(levelPoll)
+        _audioLevels.value = CallAudioLevels()
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var appContext: Context? = null
@@ -503,6 +541,7 @@ object CallEngine {
             videoCapturer?.startCapture(720, 1280, 24)
             localVideoTrack?.setEnabled(true)
         }
+        startLevelPolling()
         true
         } catch (error: Throwable) {
             Log.e("CALL_ENGINE", "Peer creation failed", error)
@@ -703,6 +742,7 @@ object CallEngine {
 
     private fun cleanup(finalStatus: String) {
         val wasConnected = _state.value.connectedAt > 0L
+        stopLevelPolling()
         stopRingback()
         appContext?.let(CallForegroundService::stop)
         if (proximityWakeLock?.isHeld == true) runCatching { proximityWakeLock?.release() }

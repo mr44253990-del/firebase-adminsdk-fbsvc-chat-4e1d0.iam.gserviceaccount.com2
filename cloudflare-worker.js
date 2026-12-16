@@ -12,7 +12,7 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 63;
+const WORKER_API_VERSION = 64;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
 const WORKER_RELEASE = "7.1.0";
@@ -1438,6 +1438,8 @@ ${webProfileUrl
     try {
       const payload = await request.json();
       let { token, title, body, senderId, senderName, senderProfileUrl, notificationType, targetId, timestamp } = payload;
+      let fallbackToken = "";
+      let pushRecipientUid = "";
 
       // 1. Parse Firebase Service Account Key
       if (!env.FIREBASE_SERVICE_ACCOUNT) {
@@ -2540,9 +2542,21 @@ ${webProfileUrl
           if (senderProfile.profileImageUrl) senderProfileUrl = String(senderProfile.profileImageUrl).slice(0, 600);
         }
         const tokDoc = await firestoreGet(env, `fcm_tokens/${recipientUid}`).catch(() => null);
-        token = (tokDoc && typeof tokDoc.token === "string" && tokDoc.token.length > 20)
-          ? tokDoc.token
-          : (recipient && typeof recipient.fcmToken === "string" ? recipient.fcmToken : "");
+        // v7.2: two token copies exist (fcm_tokens doc + profile). The fcm_tokens doc
+        // used to win unconditionally, so one failed write left a dead token in charge
+        // and notifications silently stopped. Pick whichever copy is NEWER, and keep
+        // the other as a fallback if FCM says the first is unregistered.
+        const docToken = tokDoc && typeof tokDoc.token === "string" ? tokDoc.token : "";
+        const profileToken = recipient && typeof recipient.fcmToken === "string" ? recipient.fcmToken : "";
+        const docAt = Number(tokDoc?.updatedAt || 0);
+        const profileAt = Number(recipient?.fcmTokenUpdatedAt || 0);
+        if (docToken && profileToken && docToken !== profileToken && profileAt > docAt) {
+          token = profileToken; fallbackToken = docToken;
+        } else {
+          token = docToken || profileToken;
+          fallbackToken = profileToken && profileToken !== token ? profileToken : "";
+        }
+        pushRecipientUid = recipientUid;
       }
 
       if (!token || !title || !body) {
@@ -2578,25 +2592,66 @@ ${webProfileUrl
             ...pushExtras(payload)
           },
           android: {
-            priority: "high"
+            priority: "high",
+            // Calls are useless after the ring window; messages should survive a
+            // phone being offline overnight but not arrive days later.
+            ttl: ["incoming_call", "incoming_video_call", "group_call", "call_cancelled"].includes(notificationType || "")
+              ? "60s" : "86400s"
           }
         }
       };
 
-      const fcmResponse = await fetch(fcmUrl, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${accessToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify(fcmMessage)
-      });
+      const sendToFcm = async (deviceToken) => {
+        const resp = await fetch(fcmUrl, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${accessToken}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ message: { ...fcmMessage.message, token: deviceToken } })
+        });
+        return { resp, result: await resp.json().catch(() => ({})) };
+      };
+      const isDeadToken = (resp, result) =>
+        resp.status === 404 || result?.error?.status === "UNREGISTERED" ||
+        (resp.status === 400 && /registration token|not a valid/i.test(result?.error?.message || ""));
 
-      const fcmResult = await fcmResponse.json();
+      let { resp: fcmResponse, result: fcmResult } = await sendToFcm(token);
+      if (!fcmResponse.ok && isDeadToken(fcmResponse, fcmResult)) {
+        // Dead token: remove it so it stops shadowing the good copy, then retry once
+        // with the other stored copy. Before v7.2 the dead token stayed forever and
+        // every push to that user failed the same way.
+        if (pushRecipientUid) {
+          await firestoreDelete(env, `fcm_tokens/${pushRecipientUid}`).catch(() => null);
+        }
+        if (fallbackToken) {
+          const retry = await sendToFcm(fallbackToken);
+          if (retry.resp.ok && pushRecipientUid) {
+            await firestoreSet(env, `fcm_tokens/${pushRecipientUid}`,
+              { token: fallbackToken, updatedAt: Date.now(), platform: "android" }).catch(() => null);
+          }
+          fcmResponse = retry.resp; fcmResult = retry.result;
+        }
+      }
 
       const fcmError = fcmResult?.error;
+      // A dead/invalid device token is a per-recipient outcome, not a gateway
+      // failure: answering 404 made the app retry the same dead token through three
+      // workers. Report it as a skipped push with a clear code instead.
+      const deadToken = !fcmResponse.ok && isDeadToken(fcmResponse, fcmResult);
+      if (deadToken && pushRecipientUid) {
+        // Both copies are dead: clear the profile copy too (only if it is still the
+        // token we just tried — never wipe a token registered in the meantime), so
+        // the next push reports NO_DEVICE_TOKEN instead of failing on a corpse.
+        const fresh = await firestoreGet(env, `users/${pushRecipientUid}`).catch(() => null);
+        if (fresh && (fresh.fcmToken === token || fresh.fcmToken === fallbackToken)) {
+          await fsPatch(env, `users/${pushRecipientUid}`, { fcmToken: "", fcmTokenUpdatedAt: 0 }).catch(() => null);
+        }
+      }
       return new Response(JSON.stringify({
         success: fcmResponse.ok,
+        skipped: deadToken || undefined,
+        code: deadToken ? "DEVICE_TOKEN_DEAD" : undefined,
         status: fcmResponse.status,
         messageId: fcmResponse.ok ? fcmResult?.name : null,
         error: fcmResponse.ok ? null : (fcmError?.message || "FCM rejected the request"),
@@ -2604,7 +2659,7 @@ ${webProfileUrl
         requiredPermission: fcmResponse.status === 403 ? "cloudmessaging.messages.create" : null,
         response: fcmResult
       }), {
-        status: fcmResponse.status,
+        status: deadToken ? 200 : fcmResponse.status,
         headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" }
       });
 

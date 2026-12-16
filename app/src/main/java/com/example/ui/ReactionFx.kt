@@ -54,6 +54,91 @@ object ReactionFx {
     }
 
     internal fun done(id: Long) { _bursts.value = _bursts.value.filterNot { it.id == id } }
+
+    // ---- Anchored mini-burst (v7.2) -------------------------------------------------
+    // Chat likes no longer float a big emoji in the middle of the screen. A small
+    // heart/emoji pops at the corner of the exact bubble that was liked, with a few
+    // tiny particles, then settles into the reaction chip. Anchored by message id
+    // (or any stable key, e.g. the quick-reaction button).
+    data class AnchoredBurst(val id: Long, val emoji: String, val anchorId: String, val haptic: Boolean)
+
+    private val _anchored = MutableStateFlow<List<AnchoredBurst>>(emptyList())
+    val anchored: StateFlow<List<AnchoredBurst>> = _anchored.asStateFlow()
+
+    fun fireAt(emoji: String, anchorId: String, haptic: Boolean = true) {
+        if (emoji.isBlank() || anchorId.isBlank()) return
+        val b = AnchoredBurst(++seq, emoji, anchorId, haptic)
+        _anchored.value = (_anchored.value + b).takeLast(6)
+    }
+
+    internal fun doneAnchored(id: Long) { _anchored.value = _anchored.value.filterNot { it.id == id } }
+}
+
+/**
+ * Small burst anchored to one bubble/button. Place inside the message row's Box,
+ * aligned to the bubble corner; it renders nothing until a burst targets [anchorId].
+ * Reduce-motion: a calm fade of the single emoji — no particles, no spring, no haptic.
+ */
+@Composable
+fun AnchoredReactionBurst(anchorId: String, modifier: Modifier = Modifier) {
+    val bursts by ReactionFx.anchored.collectAsState()
+    val mine = bursts.filter { it.anchorId == anchorId }
+    if (mine.isEmpty()) return
+    Box(modifier.size(72.dp), contentAlignment = Alignment.Center) {
+        mine.forEach { b -> key(b.id) { AnchoredBurstLayer(b) } }
+    }
+}
+
+@Composable
+private fun AnchoredBurstLayer(burst: ReactionFx.AnchoredBurst) {
+    val reduceMotion = rememberReduceMotion()
+    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val pop = remember { Animatable(0f) }
+    val fade = remember { Animatable(1f) }
+    LaunchedEffect(burst.id) {
+        if (burst.haptic && !reduceMotion) {
+            runCatching { haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove) }
+        }
+        if (reduceMotion) {
+            pop.snapTo(1f)
+            kotlinx.coroutines.delay(450)
+            fade.animateTo(0f, tween(250))
+        } else {
+            launch { pop.animateTo(1f, spring(dampingRatio = .42f, stiffness = 420f)) }
+            kotlinx.coroutines.delay(520)
+            fade.animateTo(0f, tween(280))
+        }
+        ReactionFx.doneAnchored(burst.id)
+    }
+    val density = LocalDensity.current
+    Box(Modifier.size(72.dp), contentAlignment = Alignment.Center) {
+        if (!reduceMotion) {
+            Canvas(Modifier.size(72.dp)) {
+                val c = center
+                val t = pop.value.coerceIn(0f, 1.2f)
+                // Six tiny hearts/dots bursting out ~30dp, fading as they travel.
+                repeat(6) { i ->
+                    val a = i / 6f * 2f * PI.toFloat() - PI.toFloat() / 2f + (i % 2) * .35f
+                    val d = with(density) { (10 + 22 * t).dp.toPx() }
+                    drawCircle(
+                        if (i % 2 == 0) Color(0xFFFF5F6D) else Color(0xFFFFB3C1),
+                        radius = with(density) { (3.2f * (1f - t * .55f)).dp.toPx() },
+                        center = Offset(c.x + cos(a) * d, c.y + sin(a) * d),
+                        alpha = (fade.value * (1f - t * .6f)).coerceIn(0f, 1f)
+                    )
+                }
+            }
+        }
+        Text(
+            burst.emoji, fontSize = 30.sp,
+            modifier = Modifier.graphicsLayer {
+                val sc = if (reduceMotion) 1f else .4f + .75f * pop.value
+                scaleX = sc; scaleY = sc
+                translationY = if (reduceMotion) 0f else -14f * pop.value
+                alpha = fade.value
+            }
+        )
+    }
 }
 
 /** Place once at the top of a screen's root Box. */

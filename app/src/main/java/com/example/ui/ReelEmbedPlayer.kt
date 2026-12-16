@@ -120,7 +120,7 @@ object ReelEmbedPlayer {
     const val PAGE_FINISHED_GRACE_MS = 5_000L
 
     private val PROVIDERS = setOf("youtube", "tiktok", "vimeo", "dailymotion")
-    private val COMMANDS = setOf("mute", "unmute", "play", "pause")
+    private val COMMANDS = setOf("mute", "unmute", "play", "pause", "volume")
     private val BRIDGE_EVENTS = setOf("ready", "playing", "paused", "error", "muted", "ended")
 
     /** Worker server-page URL for strategy 0; "" for unknown provider/id. */
@@ -185,7 +185,14 @@ object ReelEmbedPlayer {
                 if (!frame || !frame.contentWindow) return;
                 var w = frame.contentWindow;
                 try {
-                  if (PROVIDER === 'youtube') {
+                  if (cmd === 'volume') {
+                    // Unmute alone restores the provider's remembered (often
+                    // low) volume; force full volume explicitly (v7.2).
+                    if (PROVIDER === 'youtube') w.postMessage(JSON.stringify({event:'command', func:'setVolume', args:[100]}), '*');
+                    else if (PROVIDER === 'vimeo') w.postMessage(JSON.stringify({method:'setVolume', value:1}), '*');
+                    else if (PROVIDER === 'tiktok') w.postMessage({'x-tiktok-player':true, type:'unMute'}, '*');
+                    else if (PROVIDER === 'dailymotion') w.postMessage('setVolume:1', '*');
+                  } else if (PROVIDER === 'youtube') {
                     var fn = {mute:'mute', unmute:'unMute', play:'playVideo', pause:'pauseVideo'}[cmd];
                     if (fn) w.postMessage(JSON.stringify({event:'command', func:fn, args:[]}), '*');
                   } else if (PROVIDER === 'tiktok') {
@@ -263,7 +270,12 @@ object ReelEmbedPlayer {
               if (!f || !f.contentWindow) return;
               var w = f.contentWindow, cmd = '$cmd', provider = '$p';
               try {
-                if (provider === 'youtube') {
+                if (cmd === 'volume') {
+                  if (provider === 'youtube') w.postMessage(JSON.stringify({event:'command', func:'setVolume', args:[100]}), '*');
+                  else if (provider === 'vimeo') w.postMessage(JSON.stringify({method:'setVolume', value:1}), '*');
+                  else if (provider === 'tiktok') w.postMessage({'x-tiktok-player':true, type:'unMute'}, '*');
+                  else if (provider === 'dailymotion') w.postMessage('setVolume:1', '*');
+                } else if (provider === 'youtube') {
                   var fn = {mute:'mute', unmute:'unMute', play:'playVideo', pause:'pauseVideo'}[cmd];
                   if (fn) w.postMessage(JSON.stringify({event:'command', func:fn, args:[]}), '*');
                 } else if (provider === 'tiktok') {
@@ -283,7 +295,8 @@ object ReelEmbedPlayer {
 
     /** Kept for compatibility; now just a bridge command, never a reload. */
     fun unmuteScript(provider: String): String =
-        commandScript("unmute", provider) + commandScript("play", provider)
+        commandScript("unmute", provider) + commandScript("volume", provider) +
+            commandScript("play", provider)
 
     fun pauseScript(provider: String): String = commandScript("pause", provider)
 
@@ -364,6 +377,9 @@ fun ReelEmbedWebView(
     resumeNonce: Int = 0,
     onEnded: () -> Unit = {},
     onPlayingChanged: (Boolean) -> Unit = {},
+    /** True while the diagnostic card (Retry / Open original) is showing,
+     *  so the caller can lift its gesture overlay and keep buttons tappable. */
+    onFailedChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -435,7 +451,14 @@ fun ReelEmbedWebView(
         when {
             activeState.value && pausedState.value -> sendCommand(webView, "pause")
             activeState.value -> {
-                sendCommand(webView, if (mutedState.value) "mute" else "unmute")
+                if (mutedState.value) {
+                    sendCommand(webView, "mute")
+                } else {
+                    // unMute restores the provider's remembered volume, which
+                    // is often low after a muted preload; force 100% (v7.2).
+                    sendCommand(webView, "unmute")
+                    sendCommand(webView, "volume")
+                }
                 sendCommand(webView, "play")
             }
             preloadState.value -> {
@@ -538,6 +561,11 @@ fun ReelEmbedWebView(
         val webView = webViewRef.value ?: return@LaunchedEffect
         if (loadedKeyRef.value.isBlank()) return@LaunchedEffect
         syncDesiredState(webView)
+    }
+
+    val onFailedChangedState = rememberUpdatedState(onFailedChanged)
+    LaunchedEffect(failed, active) {
+        onFailedChangedState.value(failed && active)
     }
 
     // Force-play pulse (unexpected provider pause / app resume): re-sync the

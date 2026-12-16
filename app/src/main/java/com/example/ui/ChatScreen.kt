@@ -405,7 +405,7 @@ fun ChatScreen(
             if (!firstLoad && newest.senderId != currentUserId && chatAppearance.animateReactions &&
                 System.currentTimeMillis() - newest.timestamp < 15_000L && newest.imageUrl.isNullOrBlank() &&
                 isEmojiOnlyMessage(newest.text) && newest.text.length <= 12) {
-                ReactionFx.fire(newest.text.trim())
+                ReactionFx.fireAt(newest.text.trim(), newest.messageId, haptic = false)
             }
         }
     }
@@ -1536,7 +1536,7 @@ fun ChatScreen(
                                 viewModel.deleteMessage(recipient.uid, msg.messageId)
                             },
                             onReactSelect = { reaction ->
-                                if (chatAppearance.animateReactions && !ConvoStickers.isSticker(reaction) && msg.reactions[currentUserId] != reaction) ReactionFx.fire(reaction)
+                                if (chatAppearance.animateReactions && !ConvoStickers.isSticker(reaction) && msg.reactions[currentUserId] != reaction) ReactionFx.fireAt(reaction, msg.messageId)
                                 viewModel.addReaction(recipient.uid, msg.messageId, reaction)
                             },
                             deliveryState = deliveryStates[msg.messageId] ?: if (msg.deliveredToRecipient) "delivered" else "sent",
@@ -1603,6 +1603,14 @@ fun ChatScreen(
                                 Modifier.align(Alignment.BottomEnd).offset(x = 0.dp, y = 19.dp)
                             )
                         }
+                        // v7.2 like animation: small burst at this bubble's corner,
+                        // never a big emoji floating in the middle of the screen.
+                        AnchoredReactionBurst(
+                            anchorId = msg.messageId,
+                            modifier = Modifier
+                                .align(if (isSentByMe) Alignment.BottomEnd else Alignment.BottomStart)
+                                .offset(x = if (isSentByMe) (-4).dp else 30.dp, y = (-12).dp)
+                        )
                         }
                     }
                 }
@@ -1959,7 +1967,7 @@ fun ChatScreen(
                                             enabled = !composerLocked,
                                             onClick = {
                                                 viewModel.playLikeSound()
-                                                if (chatAppearance.animateReactions && !ConvoStickers.isSticker(quickReaction)) ReactionFx.fire(quickReaction)
+                                                if (chatAppearance.animateReactions && !ConvoStickers.isSticker(quickReaction)) ReactionFx.fireAt(quickReaction, "quick_reaction_button")
                                                 viewModel.sendMessage(
                                                     recipientUser = recipient,
                                                     text = quickReaction,
@@ -1981,12 +1989,16 @@ fun ChatScreen(
                                     if (ConvoStickers.isSticker(quickReaction)) ConvoStickerView(quickReaction, 40.dp, animate = chatAppearance.animateReactions)
                                     else if (chatAppearance.animateReactions) WobbleEmoji(quickReaction) else Text(quickReaction, fontSize = 27.sp)
                                 }
+                                AnchoredReactionBurst(
+                                    anchorId = "quick_reaction_button",
+                                    modifier = Modifier.align(Alignment.TopCenter).offset(y = (-34).dp)
+                                )
                                 DropdownMenu(showReactionPicker, { showReactionPicker = false }) {
                                     // Send another reaction just this once (the chat's emoji stays the same).
                                     QuickSendOnceRow { once ->
                                         showReactionPicker = false
                                         viewModel.playLikeSound()
-                                        if (chatAppearance.animateReactions) ReactionFx.fire(once)
+                                        if (chatAppearance.animateReactions) ReactionFx.fireAt(once, "quick_reaction_button")
                                         viewModel.sendMessage(recipientUser = recipient, text = once)
                                     }
                                     Text(tr("Chat emoji · changes for both of you"), style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp))
@@ -2030,7 +2042,7 @@ fun ChatScreen(
         }
         }
     }
-    ReactionFxOverlay()
+    // v7.2: no centre-screen reaction overlay in chat — likes burst at the bubble.
     }
 
     if (showScheduleDialog) {
