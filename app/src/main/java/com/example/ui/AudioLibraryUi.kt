@@ -174,6 +174,10 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
     // quiet background update, [showingCache] labels a saved (maybe offline) list.
     var refreshing by remember { mutableStateOf(false) }
     var showingCache by remember { mutableStateOf(false) }
+    // v7.3: Retry re-runs the fetch; lastPlaying keeps the now-playing bar
+    // alive even if the list refreshes underneath it.
+    var reloadNonce by remember { mutableIntStateOf(0) }
+    var lastPlaying by remember { mutableStateOf<AudioTrack?>(null) }
     val playing by AudioStreamPlayer.playingUrl.collectAsState()
     val loading by AudioStreamPlayer.loading.collectAsState()
     // Starred is local: filtering it never touches the network, and starring a
@@ -188,10 +192,13 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
     }
     // Cache-first catalogue loading: instant cached list, silent background
     // refresh, progressive paint as each catalogue lands, offline keeps cache.
-    LaunchedEffect(source, submitted) {
+    LaunchedEffect(source, submitted, reloadNonce) {
         if (source.isBlank() || source == "starred") return@LaunchedEffect
         val forSource = source
         val forQuery = submitted
+        // Clear any stale empty state immediately (v7.3) so a previous
+        // "Nothing found" never lingers over a new search.
+        failed = false
         val cacheKey = AudioCache.key(forSource, forQuery, realSources.joinToString(","))
         val cached = AudioCache.get(context, cacheKey)
         if (cached != null && cached.tracks.isNotEmpty()) {
@@ -201,23 +208,40 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
             busy = true; failed = false; showingCache = false
         }
         refreshing = cached != null
-        val found = runCatching {
+        // v7.3 root-cause fix: runCatching swallowed CancellationException,
+        // so a cancelled older search (typing/tab switch) finished seconds
+        // later and overwrote newer results with empty + "Nothing found"
+        // while a song was playing. Rethrow cancellation, and guard every
+        // final write with the generation that started this fetch.
+        val found = try {
             if (forSource == "all") {
                 AudioLibraryApi.searchAllProgressive(realSources, forQuery, config) { partial ->
                     // Progressive paint, but never over a newer tab/query.
                     if (partial.isNotEmpty() && source == forSource && submitted == forQuery) {
-                        results = partial; busy = false
+                        results = partial; busy = false; failed = false
                     }
                 }
             } else {
-                AudioLibraryApi.search(forSource, forQuery, config)
+                kotlinx.coroutines.withTimeoutOrNull(15_000) {
+                    AudioLibraryApi.search(forSource, forQuery, config)
+                }.orEmpty()
             }
-        }.getOrDefault(emptyList())
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (source != forSource || submitted != forQuery) return@LaunchedEffect
         refreshing = false
         when {
             found.isNotEmpty() -> {
                 results = found; busy = false; failed = false; showingCache = false
                 AudioCache.put(context, cacheKey, found)
+            }
+            results.isNotEmpty() -> {
+                // Progressive/cached results already on screen: one hiccup
+                // must never replace them with a fake empty state.
+                busy = false; failed = false; showingCache = cached != null
             }
             cached == null || cached.tracks.isEmpty() -> {
                 results = emptyList(); busy = false; failed = true; showingCache = false
@@ -365,9 +389,18 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                             if (source == "starred") {
                                 Spacer(Modifier.height(14.dp))
                                 OutlinedButton(onClick = { source = "all" }, shape = CircleShape) { Text("Browse all catalogues") }
-                            } else if (query.isNotBlank()) {
+                            } else {
                                 Spacer(Modifier.height(14.dp))
-                                OutlinedButton(onClick = { query = ""; submitted = "" }, shape = CircleShape) { Text("Clear search") }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(onClick = { reloadNonce++ }, shape = CircleShape) {
+                                        Icon(Icons.Default.Refresh, null, Modifier.size(17.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Retry • আবার চেষ্টা")
+                                    }
+                                    if (query.isNotBlank()) {
+                                        OutlinedButton(onClick = { query = ""; submitted = "" }, shape = CircleShape) { Text("Clear search") }
+                                    }
+                                }
                             }
                         }
                     }
@@ -426,7 +459,9 @@ fun AudioLibrarySheet(config: FlagshipConfig, onPick: (AudioTrack) -> Unit, onDi
                     }
                 }
                 // Floating glass now-playing bar (second glass surface; list stays flat).
-                val nowPlaying = results.firstOrNull { it.url == playing } ?: starred.firstOrNull { it.url == playing }
+                val foundPlaying = results.firstOrNull { it.url == playing } ?: starred.firstOrNull { it.url == playing }
+                if (foundPlaying != null) lastPlaying = foundPlaying
+                val nowPlaying = foundPlaying ?: lastPlaying?.takeIf { it.url == playing }
                 if (playing.isNotBlank() && nowPlaying != null) {
                     Row(
                         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)

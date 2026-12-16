@@ -4,6 +4,17 @@ Branch: `feature/nova-2050-mega-update` · version 5.0.0 (code 63) · Worker API
 
 Legend: ✅ done in this branch · 🔧 needs a one-time server step by the admin (see bottom) · 📱 needs a check on a real phone
 
+## AM. Version 7.3.0 — auto-pause/scroll fix, boost on, ⋮ sheet, audio empty fix, post cards (2026-12-16)
+
+Worker API 65 (embed page: volume + restart commands). Rakib phone report + screenshot.
+
+- **Auto-pause root causes fixed:** manual AUDIOFOCUS_GAIN fought the embed WebView's own focus; LOSS wrote user-intent isPaused with no GAIN resume (stuck until tap) — manual request removed, ExoPlayer handleAudioFocus=true. Watchdog retries play while active/not user-paused (autoplay block, pre-playing visibility pause, ignored first command). Ended safety-net: auto-scroll off restarts (seek 0 + play bridge command; Dailymotion/TikTok-local never looped). First tap on a stopped reel plays. Pager fling capped at 1 page.
+- **Auto-scroll default OFF** (versioned pref key resets stale ON once; toggle now visible in ⋮ sheet + settings). **Loudness boost default ON**, +10dB on the real native audio session (session 0 was a no-op on many phones), embed falls back to output mix; worker page now honours volume command.
+- **⋮ menu redesign:** stock dropdown → glass bottom sheet, gradient icon tiles, Engage/Video/Playback/More sections, visible switches (sound/boost/auto-scroll), staggered spring rows.
+- **Audio 'Nothing found' root cause:** runCatching swallowed CancellationException — a cancelled older search finished later and emptied newer results while a song played. Cancellation rethrown, generation-guarded writes, progressive/cached results never replaced by fake empty, archive fan-out capped (IO saturation/rate-limit), Retry button, now-playing bar survives list refresh.
+- **Post cards dynamic:** liquid-glass container (radius 28, no blur/shadow), smarter typography (19sp title, 15.5sp name), pill action bar 48dp with counts-ready labels, styled-post contrast fixed (summary/divider/actions/music light), skeleton matched.
+- 📱 Phone retest: reels never auto-pause/auto-scroll, boost audible, ⋮ sheet, audio search typing fast, post feed scroll/design.
+
 ## AL. Version 7.2.0 — Reels redesign, audio cache, call amplitude, notification fix (2026-12-16)
 
 Worker API 64. Rakib reference screenshot + English spec: unified nav, clean reels, no side rail.

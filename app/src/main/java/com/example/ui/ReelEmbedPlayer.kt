@@ -120,7 +120,7 @@ object ReelEmbedPlayer {
     const val PAGE_FINISHED_GRACE_MS = 5_000L
 
     private val PROVIDERS = setOf("youtube", "tiktok", "vimeo", "dailymotion")
-    private val COMMANDS = setOf("mute", "unmute", "play", "pause", "volume")
+    private val COMMANDS = setOf("mute", "unmute", "play", "pause", "volume", "restart")
     private val BRIDGE_EVENTS = setOf("ready", "playing", "paused", "error", "muted", "ended")
 
     /** Worker server-page URL for strategy 0; "" for unknown provider/id. */
@@ -192,6 +192,11 @@ object ReelEmbedPlayer {
                     else if (PROVIDER === 'vimeo') w.postMessage(JSON.stringify({method:'setVolume', value:1}), '*');
                     else if (PROVIDER === 'tiktok') w.postMessage({'x-tiktok-player':true, type:'unMute'}, '*');
                     else if (PROVIDER === 'dailymotion') w.postMessage('setVolume:1', '*');
+                  } else if (cmd === 'restart') {
+                    if (PROVIDER === 'youtube') { w.postMessage(JSON.stringify({event:'command', func:'seekTo', args:[0,true]}), '*'); w.postMessage(JSON.stringify({event:'command', func:'playVideo', args:[]}), '*'); }
+                    else if (PROVIDER === 'vimeo') { w.postMessage(JSON.stringify({method:'setCurrentTime', value:0}), '*'); w.postMessage(JSON.stringify({method:'play'}), '*'); }
+                    else if (PROVIDER === 'tiktok') { w.postMessage({'x-tiktok-player':true, type:'seekTo', value:0}, '*'); w.postMessage({'x-tiktok-player':true, type:'play'}, '*'); }
+                    else if (PROVIDER === 'dailymotion') { w.postMessage(JSON.stringify({command:'seek', parameters:[0]}), '*'); w.postMessage(JSON.stringify({command:'play'}), '*'); }
                   } else if (PROVIDER === 'youtube') {
                     var fn = {mute:'mute', unmute:'unMute', play:'playVideo', pause:'pauseVideo'}[cmd];
                     if (fn) w.postMessage(JSON.stringify({event:'command', func:fn, args:[]}), '*');
@@ -275,6 +280,11 @@ object ReelEmbedPlayer {
                   else if (provider === 'vimeo') w.postMessage(JSON.stringify({method:'setVolume', value:1}), '*');
                   else if (provider === 'tiktok') w.postMessage({'x-tiktok-player':true, type:'unMute'}, '*');
                   else if (provider === 'dailymotion') w.postMessage('setVolume:1', '*');
+                } else if (cmd === 'restart') {
+                  if (provider === 'youtube') { w.postMessage(JSON.stringify({event:'command', func:'seekTo', args:[0,true]}), '*'); w.postMessage(JSON.stringify({event:'command', func:'playVideo', args:[]}), '*'); }
+                  else if (provider === 'vimeo') { w.postMessage(JSON.stringify({method:'setCurrentTime', value:0}), '*'); w.postMessage(JSON.stringify({method:'play'}), '*'); }
+                  else if (provider === 'tiktok') { w.postMessage({'x-tiktok-player':true, type:'seekTo', value:0}, '*'); w.postMessage({'x-tiktok-player':true, type:'play'}, '*'); }
+                  else if (provider === 'dailymotion') { w.postMessage(JSON.stringify({command:'seek', parameters:[0]}), '*'); w.postMessage(JSON.stringify({command:'play'}), '*'); }
                 } else if (provider === 'youtube') {
                   var fn = {mute:'mute', unmute:'unMute', play:'playVideo', pause:'pauseVideo'}[cmd];
                   if (fn) w.postMessage(JSON.stringify({event:'command', func:fn, args:[]}), '*');
@@ -375,6 +385,7 @@ fun ReelEmbedWebView(
     aspectRatio: Float = 0f,
     loop: Boolean = true,
     resumeNonce: Int = 0,
+    restartNonce: Int = 0,
     onEnded: () -> Unit = {},
     onPlayingChanged: (Boolean) -> Unit = {},
     /** True while the diagnostic card (Retry / Open original) is showing,
@@ -574,6 +585,16 @@ fun ReelEmbedWebView(
         if (resumeNonce <= 0) return@LaunchedEffect
         val webView = webViewRef.value ?: return@LaunchedEffect
         if (loadedKeyRef.value.isNotBlank()) syncDesiredState(webView)
+    }
+
+    // Restart pulse (ended with auto-scroll off): seek to 0 + play (v7.3).
+    LaunchedEffect(restartNonce) {
+        if (restartNonce <= 0) return@LaunchedEffect
+        val webView = webViewRef.value ?: return@LaunchedEffect
+        if (loadedKeyRef.value.isNotBlank() && activeState.value && !pausedState.value) {
+            sendCommand(webView, "restart")
+            if (!mutedState.value) sendCommand(webView, "volume")
+        }
     }
 
     // Bridge deadline. Restarts when the page becomes active (full active

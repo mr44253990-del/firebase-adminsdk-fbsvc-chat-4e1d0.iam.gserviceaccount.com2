@@ -2,6 +2,8 @@ package com.example.video
 
 import android.content.Context
 import android.net.Uri
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.database.StandaloneDatabaseProvider
@@ -39,7 +41,15 @@ object VideoPlayerManager {
         val upstream = DefaultHttpDataSource.Factory().setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(15_000).setReadTimeoutMs(25_000)
         val factory = CacheDataSource.Factory().setCache(simpleCache).setUpstreamDataSourceFactory(upstream).setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
         cacheFactory = factory
-        return ExoPlayer.Builder(app).setMediaSourceFactory(DefaultMediaSourceFactory(factory)).build().also {
+        return ExoPlayer.Builder(app).setMediaSourceFactory(DefaultMediaSourceFactory(factory))
+            // v7.3: ExoPlayer owns audio focus (the reel UI no longer fights
+            // the embed WebView for it); transient loss ducks/pauses and
+            // focus gain resumes automatically.
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(),
+                /* handleAudioFocus = */ true
+            ).build().also {
             it.repeatMode = Player.REPEAT_MODE_ONE
             player = it
         }
@@ -63,6 +73,21 @@ object VideoPlayerManager {
         exo.volume = if (sound) 1f else 0f
         exo.playWhenReady = play
         return exo
+    }
+
+    /** Real audio session for LoudnessEnhancer (0 = output mix fallback). */
+    @Synchronized
+    fun audioSessionId(): Int = player?.audioSessionId?.takeIf { it != 0 } ?: 0
+
+    /** Restart the current native reel from 0 and play (ended safety-net). */
+    @Synchronized
+    fun restart(ownerId: String) {
+        if (owner != ownerId) return
+        player?.let {
+            if (it.playerError != null || it.playbackState == Player.STATE_IDLE) it.prepare()
+            it.seekTo(0)
+            it.playWhenReady = true
+        }
     }
 
     @Synchronized

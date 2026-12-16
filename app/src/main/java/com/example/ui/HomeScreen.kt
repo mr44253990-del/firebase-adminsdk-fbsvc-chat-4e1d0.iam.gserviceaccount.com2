@@ -49,6 +49,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -4037,11 +4039,13 @@ fun ReelsFeedScreen(
     val reelsPrefs = remember(context) {
         context.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
     }
-    var autoScroll by remember { mutableStateOf(reelsPrefs.getBoolean("auto_scroll", false)) }
+    // v7.3: versioned keys reset stale prefs once — auto-scroll OFF by
+    // default (Rakib), loudness boost ON by default; user choice then sticks.
+    var autoScroll by remember { mutableStateOf(reelsPrefs.getBoolean("auto_scroll_v2", false)) }
     // Sound / loudness / preload live here so the header settings sheet, the
     // per-reel ⋮ menu and the players all share one state (v7.2).
     var soundOn by remember { mutableStateOf(reelsPrefs.getBoolean("reel_sound_on", true)) }
-    var loudnessBoost by remember { mutableStateOf(reelsPrefs.getBoolean("loudness_boost", false)) }
+    var loudnessBoost by remember { mutableStateOf(reelsPrefs.getBoolean("loudness_boost_v2", true)) }
     var preloadNext by remember { mutableStateOf(reelsPrefs.getBoolean("preload_next", true)) }
     fun setSoundOn(on: Boolean) {
         soundOn = on
@@ -4049,7 +4053,7 @@ fun ReelsFeedScreen(
     }
     fun setLoudnessBoost(on: Boolean) {
         loudnessBoost = on
-        reelsPrefs.edit().putBoolean("loudness_boost", on).apply()
+        reelsPrefs.edit().putBoolean("loudness_boost_v2", on).apply()
     }
     val feedScope = rememberCoroutineScope()
 
@@ -4162,7 +4166,7 @@ fun ReelsFeedScreen(
                 Spacer(Modifier.height(8.dp))
                 ReelSettingSwitch("Auto-scroll • শেষ হলে পরের ভিডিও", autoScroll) {
                     autoScroll = it
-                    reelsPrefs.edit().putBoolean("auto_scroll", it).apply()
+                    reelsPrefs.edit().putBoolean("auto_scroll_v2", it).apply()
                 }
                 ReelSettingSwitch("Sound • শব্দ চালু", soundOn) { setSoundOn(it) }
                 ReelSettingSwitch("Loudness boost • শব্দ জোরে (সীমিত, বিকৃতি ছাড়া)", loudnessBoost) { setLoudnessBoost(it) }
@@ -4292,7 +4296,7 @@ fun ReelsFeedScreen(
                         }
                     }
                 }
-                VerticalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
+                VerticalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1, flingBehavior = PagerDefaults.flingBehavior(pager, PagerSnapDistance.atMost(1))) { page ->
                     val source = reels[page % reels.size]
                     ImmersiveVideoPage(
                         post = source, owner = users.find { it.uid == source.senderId },
@@ -4303,6 +4307,10 @@ fun ReelsFeedScreen(
                         soundOn = soundOn, onSoundChange = { setSoundOn(it) },
                         loudnessBoost = loudnessBoost,
                         onToggleLoudnessBoost = { setLoudnessBoost(!loudnessBoost) },
+                        onToggleAutoScroll = {
+                            autoScroll = !autoScroll
+                            reelsPrefs.edit().putBoolean("auto_scroll_v2", autoScroll).apply()
+                        },
                         bottomContentPaddingDp = 104,
                         topChromePaddingDp = 112,
                         onEnded = {
@@ -4480,6 +4488,105 @@ private fun ReelsTopChrome(
     }
 }
 
+
+/** v7.3 ⋮ menu row: gradient icon tile + label/subtitle, spring press feel. */
+@Composable
+private fun ReelMenuRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    subtitle: String = "",
+    colors: List<Color>,
+    index: Int = 0,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { kotlinx.coroutines.delay(index * 28L); shown = true }
+    val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(240), label = "menuRowAlpha")
+    val shift by animateFloatAsState(if (shown) 0f else 26f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium), label = "menuRowShift")
+    Row(
+        Modifier.fillMaxWidth()
+            .graphicsLayer { this.alpha = alpha; translationY = shift }
+            .clip(RoundedCornerShape(20.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .38f))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .35f), RoundedCornerShape(20.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(42.dp).clip(RoundedCornerShape(14.dp))
+                .background(Brush.linearGradient(colors)),
+            contentAlignment = Alignment.Center
+        ) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(21.dp)) }
+        Spacer(Modifier.width(13.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                label, fontSize = 15.sp, fontWeight = FontWeight.Bold,
+                color = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotBlank()) Text(
+                subtitle, fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
+        }
+        Icon(Icons.Default.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
+    }
+}
+
+/** v7.3 ⋮ menu switch row (sound / boost / auto-scroll state always visible). */
+@Composable
+private fun ReelMenuSwitch(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    subtitle: String,
+    colors: List<Color>,
+    checked: Boolean,
+    index: Int = 0,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { kotlinx.coroutines.delay(index * 28L); shown = true }
+    val alpha by animateFloatAsState(if (shown) 1f else 0f, tween(240), label = "menuSwitchAlpha")
+    val shift by animateFloatAsState(if (shown) 0f else 26f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium), label = "menuSwitchShift")
+    Row(
+        Modifier.fillMaxWidth()
+            .graphicsLayer { this.alpha = alpha; translationY = shift }
+            .clip(RoundedCornerShape(20.dp))
+            .background(
+                if (checked) Brush.horizontalGradient(colors.map { it.copy(alpha = .20f) })
+                else Brush.horizontalGradient(listOf(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .38f), MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .38f)))
+            )
+            .border(1.dp, if (checked) colors.first().copy(alpha = .55f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = .35f), RoundedCornerShape(20.dp))
+            .clickable { onCheckedChange(!checked) }
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier.size(42.dp).clip(RoundedCornerShape(14.dp))
+                .background(Brush.linearGradient(colors)),
+            contentAlignment = Alignment.Center
+        ) { Icon(icon, null, tint = Color.White, modifier = Modifier.size(21.dp)) }
+        Spacer(Modifier.width(13.dp))
+        Column(Modifier.weight(1f)) {
+            Text(label, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun ReelMenuSection(title: String) {
+    Text(
+        title.uppercase(), fontSize = 11.sp, fontWeight = FontWeight.ExtraBold,
+        letterSpacing = 1.2.sp, color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 6.dp, top = 14.dp, bottom = 7.dp)
+    )
+}
+
 @Composable
 private fun ReelSettingSwitch(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(
@@ -4521,13 +4628,13 @@ fun VerticalVideoFeedDialog(
     val dialogContext = LocalContext.current
     val autoScroll = remember(dialogContext) {
         dialogContext.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
-            .getBoolean("auto_scroll", false)
+            .getBoolean("auto_scroll_v2", false)
     }
     val dialogPrefs = remember(dialogContext) {
         dialogContext.getSharedPreferences("convo_reels", Context.MODE_PRIVATE)
     }
     var dialogSoundOn by remember { mutableStateOf(dialogPrefs.getBoolean("reel_sound_on", true)) }
-    var dialogBoost by remember { mutableStateOf(dialogPrefs.getBoolean("loudness_boost", false)) }
+    var dialogBoost by remember { mutableStateOf(dialogPrefs.getBoolean("loudness_boost_v2", true)) }
     val dialogScope = rememberCoroutineScope()
     LaunchedEffect(Unit) { ReelsConfig.start() }
     val pagerState = rememberPagerState(initialPage = startIndex.coerceIn(videos.indices), pageCount = { videos.size })
@@ -4553,7 +4660,7 @@ fun VerticalVideoFeedDialog(
                     loudnessBoost = dialogBoost,
                     onToggleLoudnessBoost = {
                         dialogBoost = !dialogBoost
-                        dialogPrefs.edit().putBoolean("loudness_boost", dialogBoost).apply()
+                        dialogPrefs.edit().putBoolean("loudness_boost_v2", dialogBoost).apply()
                     },
                     onEnded = {
                         // Stop at the end of this finite list (no wrap).
@@ -4597,8 +4704,9 @@ private fun ImmersiveVideoPage(
     autoScroll: Boolean = false,
     soundOn: Boolean = true,
     onSoundChange: (Boolean) -> Unit = {},
-    loudnessBoost: Boolean = false,
+    loudnessBoost: Boolean = true,
     onToggleLoudnessBoost: () -> Unit = {},
+    onToggleAutoScroll: () -> Unit = {},
     /** Creator-info bottom padding: clears the floating nav capsule in the feed. */
     bottomContentPaddingDp: Int = 16,
     /** ⋮ menu top padding: below the reels header in the feed. */
@@ -4626,20 +4734,40 @@ private fun ImmersiveVideoPage(
     var isPaused by remember(post.id) { mutableStateOf(false) }
     var providerPlaying by remember(post.id) { mutableStateOf(false) }
     var resumeNonce by remember(post.id) { mutableIntStateOf(0) }
+    var restartNonce by remember(post.id) { mutableIntStateOf(0) }
     var ended by remember(post.id) { mutableStateOf(false) }
     val reelsConfig by ReelsConfig.state.collectAsState()
     fun handlePlayingChanged(playing: Boolean) {
-        val wasPlaying = providerPlaying
         providerPlaying = playing
         if (playing) ended = false
-        // Unexpected pause while this page is active and the user did not
-        // pause: force-play again instead of staying stuck.
-        if (!playing && wasPlaying && isActive && !isPaused && !ended) resumeNonce++
+        // v7.3: any unexpected stop while active and not user-paused gets a
+        // resume nudge; the watchdog below keeps retrying if it is ignored.
+        if (!playing && isActive && !isPaused && !ended) resumeNonce++
     }
     fun handleEnded() {
-        ended = true
         providerPlaying = false
-        if (isActive) onEnded()
+        if (!isActive) return
+        onEnded()
+        if (!autoScroll) {
+            // Loop safety-net (v7.3): some providers never loop (Dailymotion,
+            // TikTok local wrapper), so an ended reel used to sit stopped
+            // until a double-tap. Restart it ourselves instead.
+            ended = false
+            restartNonce++
+        } else {
+            ended = true
+        }
+    }
+    // Watchdog (v7.3): if this page is active, the user did not pause, and
+    // nothing is playing, keep asking the player to play. Covers autoplay
+    // blocks, visibility pauses before the first 'playing' event, and
+    // providers ignoring the first play command. Bounded retries.
+    LaunchedEffect(isActive, isPaused, providerPlaying, ended, embedFailed) {
+        if (!isActive || isPaused || providerPlaying || ended || embedFailed) return@LaunchedEffect
+        repeat(6) {
+            kotlinx.coroutines.delay(1400)
+            if (isActive && !isPaused && !providerPlaying && !ended) resumeNonce++
+        }
     }
     LaunchedEffect(isActive) {
         if (!isActive) { isPaused = false; ended = false }
@@ -4659,53 +4787,25 @@ private fun ImmersiveVideoPage(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var heartBurst by remember(post.id) { mutableStateOf(0) }
-    // Audio focus (v7.2 sound fix): while this reel is active with sound on,
-    // hold media audio focus so other apps duck/stop instead of this reel
-    // playing quietly under them. A permanent loss (e.g. a call) pauses via
-    // user-intent state; transient ducking is left to the system.
-    DisposableEffect(isActive, soundOn, post.id) {
-        if (!isActive || !soundOn) return@DisposableEffect onDispose { }
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE)
-            as? android.media.AudioManager
-        val listener = android.media.AudioManager.OnAudioFocusChangeListener { change ->
-            if (change == android.media.AudioManager.AUDIOFOCUS_LOSS &&
-                activeNow.value && !userPausedNow.value
-            ) isPaused = true
-        }
-        val request = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    android.media.AudioAttributes.Builder()
-                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener(listener)
-                .build()
-        } else null
-        runCatching {
-            if (request != null) audioManager?.requestAudioFocus(request)
-            else audioManager?.requestAudioFocus(
-                listener, android.media.AudioManager.STREAM_MUSIC,
-                android.media.AudioManager.AUDIOFOCUS_GAIN
-            )
-        }
-        onDispose {
-            runCatching {
-                if (request != null) audioManager?.abandonAudioFocusRequest(request)
-                else audioManager?.abandonAudioFocus(listener)
-            }
-        }
-    }
-    // Optional loudness boost (⋮ menu): capped +6 dB on the output mix with
-    // the enhancer's limiter, only while this reel is active. Device
-    // dependent — on some phones session 0 is a no-op; never distorts by
-    // design (gain is capped and released as soon as the reel leaves).
+    // v7.3: NO manual audio-focus request here. The active reel used to
+    // request AUDIOFOCUS_GAIN itself while the embed WebView (Chromium) also
+    // takes focus to play — they fought, the provider paused, and the LOSS
+    // listener wrote isPaused=true (user intent!) with no resume on GAIN,
+    // leaving the reel stuck until a manual tap. Chromium manages its own
+    // focus; native ExoPlayer now handles focus itself
+    // (VideoPlayerManager handleAudioFocus=true). isPaused is written ONLY
+    // by the tap gesture and the !isActive reset.
+    // Loudness boost (v7.3: ON by default): +10 dB through the enhancer's
+    // limiter on the REAL audio session for native reels (session 0 was a
+    // no-op on many phones — why boost 'did not work'); embed WebViews expose
+    // no session, so they fall back to the output mix (device-dependent).
     DisposableEffect(isActive, loudnessBoost, soundOn, post.id) {
         if (!isActive || !loudnessBoost || !soundOn) return@DisposableEffect onDispose { }
+        val session = if (post.videoUrl.isNotBlank())
+            com.example.video.VideoPlayerManager.audioSessionId() else 0
         val enhancer = runCatching {
-            android.media.audiofx.LoudnessEnhancer(0).apply {
-                setTargetGain(600)
+            android.media.audiofx.LoudnessEnhancer(session).apply {
+                setTargetGain(1000)
                 enabled = true
             }
         }.getOrNull()
@@ -4731,6 +4831,7 @@ private fun ImmersiveVideoPage(
                 thumbnailUrl = post.thumbnailUrl.ifBlank { post.imageUrl }, active = isActive,
                 playWhenReady = isActive && !isPaused, sound = soundOn,
                 repeat = !autoScroll, blurEnabled = reelsConfig.blurEnabled,
+                resumeNonce = resumeNonce, restartNonce = restartNonce,
                 onEnded = { handleEnded() },
                 onPlayingChanged = { playing -> if (isActive) handlePlayingChanged(playing) },
                 modifier = Modifier.fillMaxSize()
@@ -4751,7 +4852,7 @@ private fun ImmersiveVideoPage(
                 aspectRatio = if (post.embedWidth > 0 && post.embedHeight > 0)
                     post.embedWidth.toFloat() / post.embedHeight.toFloat() else 0f,
                 loop = !autoScroll,
-                resumeNonce = resumeNonce,
+                resumeNonce = resumeNonce, restartNonce = restartNonce,
                 onEnded = { handleEnded() },
                 onPlayingChanged = { playing -> if (isActive) handlePlayingChanged(playing) },
                 onFailedChanged = { embedFailed = it },
@@ -4794,7 +4895,15 @@ private fun ImmersiveVideoPage(
                             val now = System.currentTimeMillis()
                             val isDoubleTap = now - lastTapMs < 300L
                             lastTapMs = if (isDoubleTap) 0L else now
-                            isPaused = !isPaused
+                            if (!isDoubleTap && !providerPlaying && !isPaused) {
+                                // Already stopped (ended/provider pause): the
+                                // first tap must PLAY, not pause (v7.3).
+                                ended = false
+                                resumeNonce++
+                            } else {
+                                isPaused = !isPaused
+                                if (!isPaused) { ended = false; resumeNonce++ }
+                            }
                             if (isDoubleTap) {
                                 heartAt = offset
                                 heartBurst++
@@ -4817,7 +4926,7 @@ private fun ImmersiveVideoPage(
                 }
         )
         AnimatedVisibility(
-            visible = isPaused && !providerPlaying,
+            visible = (isPaused || ended) && !providerPlaying && isActive,
             modifier = Modifier.align(Alignment.Center)
         ) {
             Box(
@@ -4907,126 +5016,143 @@ private fun ImmersiveVideoPage(
             ) {
                 Icon(Icons.Default.MoreVert, "More • আরো", tint = Color.White, modifier = Modifier.size(21.dp))
             }
-            DropdownMenu(expanded = showOverflow, onDismissRequest = { showOverflow = false }) {
-                DropdownMenuItem(
-                    text = { Text("Comments (${post.comments.size}) • কমেন্ট") },
-                    leadingIcon = { Icon(Icons.Outlined.ChatBubbleOutline, null) },
-                    onClick = {
-                        showOverflow = false
-                        ReelSignalStore.recordInteraction(context, post, 0.5)
-                        showComments = true
+        }
+        // v7.3 ⋮ menu redesign: glass bottom sheet, gradient icon tiles,
+        // sections, visible switches, staggered spring entrance.
+        if (showOverflow) {
+            ModalBottomSheet(
+                onDismissRequest = { showOverflow = false },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp)
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                        .padding(horizontal = 18.dp).padding(bottom = 30.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier.size(46.dp).clip(RoundedCornerShape(16.dp))
+                                .background(Brush.linearGradient(listOf(Color(0xFF8B5CF6), Color(0xFF06B6D4)))),
+                            contentAlignment = Alignment.Center
+                        ) { Icon(Icons.Default.PlayCircle, null, tint = Color.White, modifier = Modifier.size(26.dp)) }
+                        Spacer(Modifier.width(12.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                post.title.ifBlank { post.text }.ifBlank { "Reel" },
+                                fontWeight = FontWeight.ExtraBold, fontSize = 16.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                if (isEmbed) "${post.providerName.ifBlank { "TikTok/YouTube" }} • Convo link share হবে"
+                                else "Convo reel • download করা যাবে",
+                                fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
-                )
-                DropdownMenuItem(
-                    text = { Text("Share • শেয়ার") },
-                    leadingIcon = { Icon(Icons.Default.Share, null) },
-                    onClick = {
-                        showOverflow = false
-                        ReelSignalStore.recordInteraction(context, post, 0.8)
-                        val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
-                        val shareText = listOf(post.title.ifBlank { post.text }, deepLink)
-                            .filter { it.isNotBlank() }.distinct().joinToString("\n")
-                        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text(if (isSaved) "Saved • সেভ করা আছে" else "Save • সেভ করুন") },
-                    leadingIcon = { Icon(if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder, null) },
-                    onClick = {
-                        showOverflow = false
-                        if (!isSaved) ReelSignalStore.recordInteraction(context, post, 0.8)
-                        viewModel.toggleSavedPost(post.id)
-                        Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
-                    }
-                )
-                if (!isEmbed) DropdownMenuItem(
-                    text = { Text("Download • ডাউনলোড (offline)") },
-                    leadingIcon = { Icon(Icons.Default.Download, null) },
-                    onClick = {
-                        showOverflow = false
-                        Toast.makeText(context, com.example.data.OfflineReels.downloadOne(context, post), Toast.LENGTH_LONG).show()
-                    }
-                ) else DropdownMenuItem(
-                    // Embeds are never downloaded/re-hosted (provider rules);
-                    // the honest offline path is a bookmark + the reason.
-                    text = {
-                        Text(
-                            "Offline bookmark • ${post.providerName.ifBlank { "TikTok/YouTube" }} ভিডিও তাদের নিয়মে download হয় না — Save করে রাখুন, net এলে চলবে",
-                            fontSize = 12.sp
-                        )
-                    },
-                    leadingIcon = { Icon(Icons.Outlined.BookmarkBorder, null) },
-                    onClick = {
-                        showOverflow = false
-                        if (!isSaved) {
-                            viewModel.toggleSavedPost(post.id)
+                    ReelMenuSection("Engage • যোগ দিন")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReelMenuRow(Icons.Outlined.ChatBubbleOutline, "Comments (${post.comments.size}) • কমেন্ট", "সবার মতামত দেখুন ও লিখুন", listOf(Color(0xFF6366F1), Color(0xFF8B5CF6)), 0) {
+                            showOverflow = false
+                            ReelSignalStore.recordInteraction(context, post, 0.5)
+                            showComments = true
+                        }
+                        ReelMenuRow(Icons.Default.Share, "Share • শেয়ার", "Convo link যাবে, TikTok link নয়", listOf(Color(0xFF06B6D4), Color(0xFF3B82F6)), 1) {
+                            showOverflow = false
                             ReelSignalStore.recordInteraction(context, post, 0.8)
+                            val deepLink = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                            val shareText = listOf(post.title.ifBlank { post.text }, deepLink)
+                                .filter { it.isNotBlank() }.distinct().joinToString("\n")
+                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, shareText) }, "Share reel"))
                         }
-                        Toast.makeText(context, "Bookmark করা হয়েছে • Saved — download provider নিয়মে নিষেধ", Toast.LENGTH_LONG).show()
-                    }
-                )
-                if (post.sourceUrl.isNotBlank()) DropdownMenuItem(
-                    text = { Text("Open original • মূল ভিডিও (ওখানে like/comment)") },
-                    leadingIcon = { Icon(Icons.Default.OpenInNew, null) },
-                    onClick = {
-                        showOverflow = false
-                        runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl))) }
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Copy link • লিংক কপি") },
-                    leadingIcon = { Icon(Icons.Outlined.ContentCopy, null) },
-                    onClick = {
-                        showOverflow = false
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val link = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
-                        clipboard.setPrimaryClip(ClipData.newPlainText("Convo reel link", link))
-                        Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text(if (soundOn) "Mute • শব্দ বন্ধ" else "Sound on • শব্দ চালু") },
-                    leadingIcon = { Icon(if (soundOn) Icons.Default.VolumeOff else Icons.Default.VolumeUp, null) },
-                    onClick = { showOverflow = false; setSoundOn(!soundOn) }
-                )
-                DropdownMenuItem(
-                    text = { Text(if (loudnessBoost) "Loudness boost OFF • বুস্ট বন্ধ" else "Loudness boost • শব্দ জোরে") },
-                    leadingIcon = { Icon(Icons.Default.GraphicEq, null) },
-                    onClick = {
-                        showOverflow = false
-                        onToggleLoudnessBoost()
-                        Toast.makeText(
-                            context,
-                            if (!loudnessBoost) "Boost ON • শব্দ একটু জোরে হবে" else "Boost OFF",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Offline videos • অফলাইন ভিডিও") },
-                    leadingIcon = { Icon(Icons.Default.Download, null) },
-                    onClick = { showOverflow = false; onOpenOffline() }
-                )
-                DropdownMenuItem(
-                    text = { Text("Search reels • রিলস খুঁজুন") },
-                    leadingIcon = { Icon(Icons.Default.Search, null) },
-                    onClick = { showOverflow = false; onOpenSearch() }
-                )
-                DropdownMenuItem(
-                    text = { Text("Not interested • আগ্রহ নেই") },
-                    leadingIcon = { Icon(Icons.Default.VisibilityOff, null) },
-                    onClick = { showOverflow = false; onNotInterested() }
-                )
-                DropdownMenuItem(
-                    text = { Text("Report • রিপোর্ট") },
-                    leadingIcon = { Icon(Icons.Default.Flag, null) },
-                    onClick = {
-                        showOverflow = false
-                        viewModel.submitUserReport(post.senderId, "reel_report", "Reel ${post.id}: ${post.title.take(120)}") { _, message ->
-                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                        ReelMenuRow(
+                            if (isSaved) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder,
+                            if (isSaved) "Saved • সেভ করা আছে" else "Save • সেভ করুন",
+                            "পরে দেখার জন্য রেখে দিন",
+                            listOf(Color(0xFFF59E0B), Color(0xFFEF4444)), 2
+                        ) {
+                            showOverflow = false
+                            if (!isSaved) ReelSignalStore.recordInteraction(context, post, 0.8)
+                            viewModel.toggleSavedPost(post.id)
+                            Toast.makeText(context, if (isSaved) "Removed from saved" else "Saved • সেভ হয়েছে", Toast.LENGTH_SHORT).show()
                         }
                     }
-                )
+                    ReelMenuSection("Video • ভিডিও")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!isEmbed) {
+                            ReelMenuRow(Icons.Default.Download, "Download • ডাউনলোড", "Offline চলবে, Gallery-তেও যাবে", listOf(Color(0xFF10B981), Color(0xFF059669)), 3) {
+                                showOverflow = false
+                                Toast.makeText(context, com.example.data.OfflineReels.downloadOne(context, post), Toast.LENGTH_LONG).show()
+                            }
+                        } else {
+                            ReelMenuRow(
+                                Icons.Outlined.BookmarkBorder, "Offline bookmark • সেভ করে রাখুন",
+                                "${post.providerName.ifBlank { "TikTok/YouTube" }} ভিডিও তাদের নিয়মে download হয় না — net এলে চলবে",
+                                listOf(Color(0xFF10B981), Color(0xFF059669)), 3
+                            ) {
+                                showOverflow = false
+                                if (!isSaved) {
+                                    viewModel.toggleSavedPost(post.id)
+                                    ReelSignalStore.recordInteraction(context, post, 0.8)
+                                }
+                                Toast.makeText(context, "Bookmark করা হয়েছে • Saved", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        if (post.sourceUrl.isNotBlank()) {
+                            ReelMenuRow(Icons.Default.OpenInNew, "Open original • মূল ভিডিও", "ওখানে আসল like/comment করা যাবে", listOf(Color(0xFFEC4899), Color(0xFF8B5CF6)), 4) {
+                                showOverflow = false
+                                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(post.sourceUrl))) }
+                            }
+                        }
+                        ReelMenuRow(Icons.Outlined.ContentCopy, "Copy link • লিংক কপি", "Convo reel link কপি হবে", listOf(Color(0xFF64748B), Color(0xFF334155)), 5) {
+                            showOverflow = false
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val link = "https://convo-chat-companion.mr4425390.workers.dev/reel/${post.id}"
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Convo reel link", link))
+                            Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
+                        }
+                        ReelMenuRow(Icons.Default.Download, "Offline videos • অফলাইন ভিডিও", "Download করা ভিডিওর তালিকা", listOf(Color(0xFF0EA5E9), Color(0xFF2563EB)), 6) {
+                            showOverflow = false; onOpenOffline()
+                        }
+                        ReelMenuRow(Icons.Default.Search, "Search reels • রিলস খুঁজুন", "Tag, title, creator দিয়ে খুঁজুন", listOf(Color(0xFF8B5CF6), Color(0xFFEC4899)), 7) {
+                            showOverflow = false; onOpenSearch()
+                        }
+                    }
+                    ReelMenuSection("Playback • চালানো")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReelMenuSwitch(
+                            if (soundOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                            "Sound • শব্দ", if (soundOn) "শব্দ চালু আছে" else "শব্দ বন্ধ আছে",
+                            listOf(Color(0xFF06B6D4), Color(0xFF0891B2)), soundOn, 8
+                        ) { setSoundOn(it) }
+                        ReelMenuSwitch(
+                            Icons.Default.GraphicEq, "Loudness boost • শব্দ জোরে",
+                            if (loudnessBoost) "Boost ON — শব্দ জোরে হবে" else "Boost OFF",
+                            listOf(Color(0xFFF97316), Color(0xFFEF4444)), loudnessBoost, 9
+                        ) {
+                            onToggleLoudnessBoost()
+                            Toast.makeText(context, if (!loudnessBoost) "Boost ON • শব্দ জোরে হবে" else "Boost OFF", Toast.LENGTH_SHORT).show()
+                        }
+                        ReelMenuSwitch(
+                            Icons.Default.SwapVert, "Auto-scroll • নিজে নিজে পরেরটা",
+                            if (autoScroll) "শেষ হলে পরের ভিডিও আসবে" else "OFF — একই ভিডিও আবার চলবে",
+                            listOf(Color(0xFF6366F1), Color(0xFF06B6D4)), autoScroll, 10
+                        ) { onToggleAutoScroll() }
+                    }
+                    ReelMenuSection("More • আরও")
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ReelMenuRow(Icons.Default.VisibilityOff, "Not interested • আগ্রহ নেই", "এরকম ভিডিও কম দেখাবো", listOf(Color(0xFF64748B), Color(0xFF475569)), 11) {
+                            showOverflow = false; onNotInterested()
+                        }
+                        ReelMenuRow(Icons.Default.Flag, "Report • রিপোর্ট", "Admin-কে জানান", listOf(Color(0xFFEF4444), Color(0xFFB91C1C)), 12, danger = true) {
+                            showOverflow = false
+                            viewModel.submitUserReport(post.senderId, "reel_report", "Reel ${post.id}: ${post.title.take(120)}") { _, message ->
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -5690,16 +5816,20 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
     // Static posts should not own an infinite animation clock. This removes a
     // large amount of per-frame work in long feeds on low/mid-range phones.
     val postScale = animatedPostScale(post.id, post.textAnimation)
-    val postShape = RoundedCornerShape(26.dp)
+    // v7.3 dynamic card: plain posts are liquid glass (static gradient + lit
+    // rim, no blur/shadow — HOT 40 safe), styled posts keep their gradient.
+    val postShape = RoundedCornerShape(28.dp)
     val postContainerModifier = (if (styledPost) {
         Modifier.fillMaxWidth()
             .background(Brush.linearGradient(postBackgroundColors(post.backgroundStyle)), postShape)
             .then(postCanvasTexture(post.backgroundStyle).let { tex -> if (tex == "none") Modifier else Modifier.clip(postShape).drawBehind { drawThemeTexture(tex, Color.White, 1.2f) } })
             .border(1.dp, Color.White.copy(alpha = .24f), postShape)
     } else {
-        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow, postShape).border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f), postShape)
+        Modifier.fillMaxWidth().dynamicLiquidGlass(postShape, strength = .92f)
     }).graphicsLayer { scaleX = postScale; scaleY = postScale }
     val primaryPostText = if (styledPost) Color.White else MaterialTheme.colorScheme.onSurface
+    val secondaryPostText = if (styledPost) Color.White.copy(alpha = .82f)
+        else MaterialTheme.colorScheme.onSurfaceVariant
 
     Box(modifier = postContainerModifier) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -5730,7 +5860,7 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                     Spacer(modifier = Modifier.width(10.dp))
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(post.senderName, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = primaryPostText, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 170.dp))
+                            Text(post.senderName, fontWeight = FontWeight.SemiBold, fontSize = 15.5.sp, color = primaryPostText, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 190.dp))
                             if (post.autoGenerated) {
                                 Spacer(Modifier.width(6.dp))
                                 Row(
@@ -5797,7 +5927,7 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
             Spacer(modifier = Modifier.height(12.dp))
 
             if (post.title.isNotBlank()) {
-                Text(post.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = primaryPostText)
+                Text(post.title, fontSize = 19.sp, lineHeight = 25.sp, fontWeight = FontWeight.ExtraBold, color = primaryPostText)
                 Spacer(Modifier.height(6.dp))
             }
             if (post.feeling.isNotBlank()) {
@@ -5937,7 +6067,7 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                 }
             }
             if (post.audioUrl.startsWith("http")) {
-                AudioTrackChip(post.audioTitle, post.audioArtist, post.audioArtwork, post.audioUrl, post.audioSource, modifier = Modifier.padding(vertical = 6.dp))
+                AudioTrackChip(post.audioTitle, post.audioArtist, post.audioArtwork, post.audioUrl, post.audioSource, modifier = Modifier.padding(vertical = 6.dp), light = styledPost)
             }
 
             // 1. Reactions & Comments Summary Row (Facebook style)
@@ -5963,30 +6093,32 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                         Spacer(modifier = Modifier.width(12.dp))
                         Text(
                             text = if (reactionCount == 1) "1 person" else "$reactionCount people",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (styledPost) Color.White else MaterialTheme.colorScheme.primary
                         )
                     }
                 } else {
                     Text(
-                        text = "Be the first to react",
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        text = "Be the first to react • প্রথম react দিন",
+                        fontSize = 12.sp,
+                        color = secondaryPostText.copy(alpha = 0.65f)
                     )
                 }
 
                 // Right side: Comment & Views count
                 Text(
                     text = "${post.comments.size} comments • ${post.viewsCount} views",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = secondaryPostText.copy(alpha = 0.85f)
                 )
             }
 
             Divider(
-                modifier = Modifier.padding(vertical = 8.dp), 
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = if (styledPost) Color.White.copy(alpha = .22f)
+                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
             )
 
             // 2. Interactive Action Buttons (Like / Comment / Share)
@@ -5994,7 +6126,19 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
             val myReaction = post.reactions[currentUserId]
 
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(
+                        if (styledPost) Color.White.copy(alpha = .16f)
+                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = .38f)
+                    )
+                    .border(
+                        1.dp,
+                        if (styledPost) Color.White.copy(alpha = .22f)
+                        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = .35f),
+                        RoundedCornerShape(999.dp)
+                    )
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -6024,7 +6168,7 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                                     }
                                 )
                             }
-                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
                         if (myReaction != null) {
                             RealReaction(myReaction, 22.dp)
@@ -6039,14 +6183,15 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                             Icon(
                                 imageVector = Icons.Outlined.ThumbUp,
                                 contentDescription = "Like",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
+                                tint = secondaryPostText,
+                                modifier = Modifier.size(20.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "Like",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontSize = 12.sp
+                                color = secondaryPostText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
                     }
@@ -6089,15 +6234,15 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                     Icon(
                         imageVector = Icons.Outlined.ChatBubbleOutline,
                         contentDescription = "Comment",
-                        tint = if (isCommentsExpanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
+                        tint = if (isCommentsExpanded) MaterialTheme.colorScheme.primary else secondaryPostText,
+                        modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Comment",
-                        color = if (isCommentsExpanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        fontWeight = if (isCommentsExpanded) FontWeight.Bold else FontWeight.Normal
+                        color = if (isCommentsExpanded) MaterialTheme.colorScheme.primary else secondaryPostText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
 
@@ -6119,14 +6264,15 @@ fun SocialPostItem(post: Post, viewModel: ChatViewModel, onProfileSelected: (Use
                     Icon(
                         imageVector = Icons.Outlined.Share,
                         contentDescription = "Share",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(18.dp)
+                        tint = secondaryPostText,
+                        modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Share",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 12.sp
+                        color = secondaryPostText,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
                 IconButton(onClick = { showPostAi = true }) {
@@ -6417,10 +6563,10 @@ private fun FeedSkeletonCard() {
     val block = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = alpha)
     Column(
         Modifier.fillMaxWidth().padding(horizontal = 14.dp)
-            .clip(RoundedCornerShape(24.dp))
+            .clip(RoundedCornerShape(28.dp))
             .background(MaterialTheme.colorScheme.surface.copy(alpha = .55f))
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f), RoundedCornerShape(24.dp))
-            .padding(14.dp),
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f), RoundedCornerShape(28.dp))
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {

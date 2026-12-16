@@ -12,10 +12,10 @@
 
 // Bump WORKER_API_VERSION whenever routes change; the Android app compares it with
 // the version it expects and tells the admin to redeploy when the Worker is older.
-const WORKER_API_VERSION = 64;
+const WORKER_API_VERSION = 65;
 // Human-readable Worker release tag, reported by the health endpoint and shown in
 // Admin → Server health so the admin can see exactly which build is live.
-const WORKER_RELEASE = "7.2.0";
+const WORKER_RELEASE = "7.3.0";
 
 // Optional extra data forwarded to the device (rich image notifications, group calls, …).
 const PUSH_EXTRA_KEYS = ["imageUrl", "roomId", "groupId", "groupName", "memberIds", "videoCall", "probeId", "chatId", "previewKind", "recipientUid"];
@@ -4304,6 +4304,34 @@ function applyCommand(raw){
   }else if(cmd==="pause"){
     if(!state.ready)pending.play=false;
     doPause();
+  }else if(cmd==="volume"){
+    // v7.3: force full volume (unmute alone restores remembered low volume).
+    if(CFG.provider==="youtube"){
+      if(ytPlayer){try{ytPlayer.unMute();ytPlayer.setVolume(100);}catch(e){}}
+      else if(ytFallback){postToFrame(JSON.stringify({event:"command",func:"unMute",args:[]}),"https://www.youtube-nocookie.com");postToFrame(JSON.stringify({event:"command",func:"setVolume",args:[100]}),"https://www.youtube-nocookie.com");}
+    }else if(CFG.provider==="vimeo"){
+      postToFrame(JSON.stringify({method:"setVolume",value:1}),"https://player.vimeo.com");
+    }else if(CFG.provider==="tiktok"){
+      postToFrame({"x-tiktok-player":true,type:"unMute"},"https://www.tiktok.com");
+    }else if(CFG.provider==="dailymotion"){
+      postToFrame(JSON.stringify({command:"setVolume",parameters:[1]}),"https://www.dailymotion.com");
+    }
+  }else if(cmd==="restart"){
+    // v7.3 loop safety-net: seek to 0 and play (providers that never loop).
+    if(CFG.provider==="youtube"){
+      if(ytPlayer){try{ytPlayer.seekTo(0,true);ytPlayer.playVideo();}catch(e){}}
+      else if(ytFallback){postToFrame(JSON.stringify({event:"command",func:"seekTo",args:[0,true]}),"https://www.youtube-nocookie.com");postToFrame(JSON.stringify({event:"command",func:"playVideo",args:[]}),"https://www.youtube-nocookie.com");}
+    }else if(CFG.provider==="vimeo"){
+      postToFrame(JSON.stringify({method:"setCurrentTime",value:0}),"https://player.vimeo.com");
+      postToFrame(JSON.stringify({method:"play"}),"https://player.vimeo.com");
+    }else if(CFG.provider==="tiktok"){
+      postToFrame({"x-tiktok-player":true,type:"seekTo",value:0},"https://www.tiktok.com");
+      postToFrame({"x-tiktok-player":true,type:"play"},"https://www.tiktok.com");
+    }else if(CFG.provider==="dailymotion"){
+      postToFrame(JSON.stringify({command:"seek",parameters:[0]}),"https://www.dailymotion.com");
+      postToFrame(JSON.stringify({command:"play"}),"https://www.dailymotion.com");
+    }
+    bigPlay.hidden=true;
   }
 }
 window.convoReelCommand=function(cmd){applyCommand(cmd);};

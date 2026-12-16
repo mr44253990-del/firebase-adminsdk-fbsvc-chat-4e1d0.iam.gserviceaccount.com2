@@ -117,7 +117,11 @@ object AudioLibraryApi {
             async {
                 val q = if (s in tagFriendlySources) expanded else query
                 val list = kotlinx.coroutines.withTimeoutOrNull(PER_SOURCE_TIMEOUT_MS) {
-                    runCatching { search(s, q, config) }.getOrDefault(emptyList())
+                    // v7.3: never swallow CancellationException — a cancelled
+                    // older search used to finish later and empty the list.
+                    try { search(s, q, config) }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { emptyList() }
                 }.orEmpty().take(12)
                 if (list.isNotEmpty()) {
                     val snapshot = synchronized(landed) { landed.add(list); ArrayList(landed) }
@@ -401,8 +405,16 @@ object AudioLibraryApi {
         val candidates = List(docs.length()) { i -> docs.optJSONObject(i) }.filterNotNull()
             .filter { it.optString("identifier").isNotBlank() }
         return kotlinx.coroutines.coroutineScope {
-            candidates.map { doc -> async { runCatching { archiveTrack(doc, source) }.getOrNull() } }
-                .map { it.await() }.filterNotNull().take(take)
+            // v7.3: resolve only a few more candidates than we keep — four
+            // archive.org catalogues each firing 14-20 metadata calls at once
+            // saturated the IO pool and rate-limited every source to empty.
+            candidates.take(take + 4).map { doc ->
+                async {
+                    try { archiveTrack(doc, source) }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { null }
+                }
+            }.map { it.await() }.filterNotNull().take(take)
         }
     }
 

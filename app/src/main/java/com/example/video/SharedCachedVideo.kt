@@ -30,6 +30,8 @@ fun SharedCachedVideo(
     sound: Boolean = true,
     repeat: Boolean = true,
     blurEnabled: Boolean = true,
+    resumeNonce: Int = 0,
+    restartNonce: Int = 0,
     onEnded: () -> Unit = {},
     onPlayingChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
@@ -70,6 +72,18 @@ fun SharedCachedVideo(
         onDispose {
             player?.removeListener(listener)
             if (active) VideoPlayerManager.detach(ownerId)
+        }
+    }
+    // Watchdog/restart nudges from the reel page (v7.3): native reels used
+    // to ignore resumeNonce entirely, so an errored/ended player stayed stuck.
+    LaunchedEffect(resumeNonce) {
+        if (resumeNonce > 0 && active && playWhenReady) {
+            VideoPlayerManager.acquire(context, ownerId, videoUrl, true, sound, repeat)
+        }
+    }
+    LaunchedEffect(restartNonce) {
+        if (restartNonce > 0 && active && playWhenReady) {
+            VideoPlayerManager.restart(ownerId)
         }
     }
     LaunchedEffect(active, playWhenReady, videoUrl, repeat) {
