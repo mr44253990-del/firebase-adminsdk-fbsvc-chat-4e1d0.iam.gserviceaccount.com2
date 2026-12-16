@@ -3999,7 +3999,6 @@ fun FullScreenStoryViewer(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ReelsFeedScreen(
